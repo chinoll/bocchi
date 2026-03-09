@@ -1,28 +1,28 @@
-//! Scaled dot-product attention using cuBLAS gemm and cuDNN softmax.
+//! Scaled dot-product attention with two backend paths:
 //!
-//! Implements the standard attention formula:
+//! 1. **cuDNN Multi-Head Attention** (preferred) — uses `cudnnMultiHeadAttnForward`
+//!    with projection sizes = 0 for pre-projected Q/K/V. This path is fused and
+//!    optimized by NVIDIA.
 //!
-//!   Attention(Q, K, V) = softmax(Q * K^T / sqrt(d_k) + mask) * V
+//! 2. **cuBLAS gemm + cuDNN softmax** (fallback) — manually composes the attention
+//!    formula using batched gemm and softmax primitives.
 //!
-//! Steps:
-//!   1. Q * K^T  via cuBLAS strided batched gemm
-//!   2. Scale by 1/sqrt(head_dim) (fused into the gemm alpha)
-//!   3. Optional additive mask
-//!   4. Causal mask (optional)
-//!   5. Softmax via cuDNN SoftmaxForward
-//!   6. Attn_weights * V via cuBLAS strided batched gemm
+//! The cuDNN MHA path is attempted first; if it fails (e.g. unsupported config or
+//! older cuDNN version), the fallback is used automatically.
 //!
 //! Input layout (already reshaped by caller):
-//!   Q, K, V: [batch * num_heads, seq_len, head_dim]
+//!   Q, K, V: [batch, num_heads, seq_len, head_dim] or [batch*num_heads, seq_len, head_dim]
 
-use std::os::raw::c_int;
+use std::os::raw::{c_int, c_uint, c_void};
+use std::ptr;
 use std::sync::Arc;
 
 use bocchi_core::{AttnConfig, BocchiError, DType, Result, Shape};
 use cudarc::cublas::sys::cublasOperation_t;
 use cudarc::cublas::{CudaBlas, GemmConfig, StridedBatchedConfig};
+use cudarc::cudnn::sys::{self as cudnn_sys, cudnnStatus_t};
 use cudarc::cudnn::{self, Cudnn, SoftmaxForward};
-use cudarc::driver::{CudaModule, CudaStream, LaunchConfig};
+use cudarc::driver::{CudaModule, CudaSlice, CudaStream, DevicePtr, LaunchConfig};
 
 use crate::memory::driver_err;
 use crate::storage::CudaStorage;
@@ -35,17 +35,321 @@ fn cudnn_err(e: cudnn::CudnnError) -> BocchiError {
     BocchiError::BackendError(format!("cuDNN (attention): {e}"))
 }
 
+fn cudnn_status_err(status: cudnn_sys::cudnnStatus_t, ctx: &str) -> BocchiError {
+    BocchiError::BackendError(format!("cuDNN MHA {ctx}: status {status:?}"))
+}
+
+// ---------------------------------------------------------------------------
+// Public entry point
+// ---------------------------------------------------------------------------
+
 /// Scaled dot-product attention.
 ///
-/// **Expected input shapes** (after reshaping by the caller):
-///   - Q: [B, num_heads, seq_q, head_dim]
-///   - K: [B, num_heads, seq_k, head_dim]
-///   - V: [B, num_heads, seq_k, head_dim]
-///   - mask (optional): broadcastable to [B, num_heads, seq_q, seq_k]
+/// Tries cuDNN `cudnnMultiHeadAttnForward` first; falls back to cuBLAS gemm
+/// + cuDNN softmax if the fused path fails.
 ///
-/// **Output**: [B, num_heads, seq_q, head_dim]
+/// **Expected input shapes** (after reshaping by the caller):
+///   - Q: `[B, num_heads, seq_q, head_dim]` or `[B*num_heads, seq_q, head_dim]`
+///   - K: `[B, num_heads, seq_k, head_dim]`
+///   - V: `[B, num_heads, seq_k, head_dim]`
+///   - mask (optional): broadcastable to `[B, num_heads, seq_q, seq_k]`
+///
+/// **Output**: same shape convention as Q.
 #[allow(clippy::too_many_arguments)]
 pub fn attention(
+    module: &Arc<CudaModule>,
+    blas: &Arc<CudaBlas>,
+    stream: &Arc<CudaStream>,
+    q: &CudaStorage,
+    q_shape: &Shape,
+    k: &CudaStorage,
+    k_shape: &Shape,
+    v: &CudaStorage,
+    v_shape: &Shape,
+    mask: Option<&CudaStorage>,
+    cfg: &AttnConfig,
+    dtype: DType,
+) -> Result<CudaStorage> {
+    // Try cuDNN fused MHA first (no mask support in cuDNN MHA path currently).
+    if mask.is_none() && dtype == DType::F32 {
+        match attention_cudnn_mha(stream, q, q_shape, k, k_shape, v, v_shape, cfg) {
+            Ok(out) => return Ok(out),
+            Err(_) => {
+                // Fallback to cuBLAS + softmax path silently.
+            }
+        }
+    }
+
+    attention_cublas_softmax(module, blas, stream, q, q_shape, k, k_shape, v, v_shape, mask, cfg, dtype)
+}
+
+// ---------------------------------------------------------------------------
+// Path 1: cuDNN Multi-Head Attention (fused)
+// ---------------------------------------------------------------------------
+
+/// Fused multi-head attention via `cudnnMultiHeadAttnForward`.
+///
+/// Uses the cuDNN MHA API with projection sizes = 0, meaning Q/K/V are
+/// already projected by the caller. cuDNN handles the softmax(Q*K^T/√d)*V
+/// computation internally with optimized kernels.
+///
+/// cuDNN SeqData layout: `[batch, beam=1, seq_len, num_heads * head_dim]`
+/// with axes `[BATCH, BEAM, TIME, VECT]`.
+#[allow(clippy::too_many_arguments)]
+fn attention_cudnn_mha(
+    stream: &Arc<CudaStream>,
+    q: &CudaStorage,
+    q_shape: &Shape,
+    k: &CudaStorage,
+    k_shape: &Shape,
+    v: &CudaStorage,
+    v_shape: &Shape,
+    cfg: &AttnConfig,
+) -> Result<CudaStorage> {
+    let q_dims = q_shape.dims();
+    let k_dims = k_shape.dims();
+    let v_dims = v_shape.dims();
+
+    // Require 4-D [B, H, S, D] for cuDNN MHA
+    if q_dims.len() != 4 || k_dims.len() != 4 || v_dims.len() != 4 {
+        return Err(BocchiError::BackendError(
+            "cuDNN MHA requires 4-D [B, H, S, D] inputs".into(),
+        ));
+    }
+
+    let batch = q_dims[0] as c_int;
+    let num_heads = q_dims[1] as c_int;
+    let seq_q = q_dims[2] as c_int;
+    let head_dim = q_dims[3] as c_int;
+    let seq_k = k_dims[2] as c_int;
+
+    let scale = cfg.scale.unwrap_or(1.0 / (head_dim as f32).sqrt()) as f64;
+    let q_size = num_heads * head_dim;
+    let k_size = num_heads * head_dim;
+    let v_size = num_heads * head_dim;
+
+    // Create cuDNN handle (per-call since Cudnn is !Send+!Sync)
+    let cudnn_handle = Cudnn::new(stream.clone()).map_err(cudnn_err)?;
+    let raw_handle = *cudnn_handle.handle();
+
+    unsafe {
+        // --- Create Attention Descriptor ---
+        let mut attn_desc: cudnn_sys::cudnnAttnDescriptor_t = ptr::null_mut();
+        let status = cudnn_sys::cudnnCreateAttnDescriptor(&mut attn_desc);
+        if status != cudnn_sys::cudnnStatus_t::CUDNN_STATUS_SUCCESS {
+            return Err(cudnn_status_err(status, "create attn desc"));
+        }
+
+        // attnMode: 0 = no special flags. Use CUDNN_ATTN_QUERYMAP_ALL_TO_ONE
+        // for standard attention where all queries attend to all keys.
+        let attn_mode: c_uint = 0; // CUDNN_ATTN_QUERYMAP_ALL_TO_ONE is the default (0)
+
+        let status = cudnn_sys::cudnnSetAttnDescriptor(
+            attn_desc,
+            attn_mode,
+            num_heads,
+            scale,
+            cudnn_sys::cudnnDataType_t::CUDNN_DATA_FLOAT,  // dataType
+            cudnn_sys::cudnnDataType_t::CUDNN_DATA_FLOAT,  // computePrec
+            cudnn_sys::cudnnMathType_t::CUDNN_DEFAULT_MATH, // mathType
+            ptr::null_mut(), // attnDropoutDesc (no dropout)
+            ptr::null_mut(), // postDropoutDesc (no dropout)
+            q_size,   // qSize = num_heads * head_dim
+            k_size,   // kSize
+            v_size,   // vSize
+            0,        // qProjSize = 0 (no Q projection, already projected)
+            0,        // kProjSize = 0
+            0,        // vProjSize = 0
+            0,        // oProjSize = 0
+            seq_q,    // qoMaxSeqLength
+            seq_k,    // kvMaxSeqLength
+            batch,    // maxBatchSize
+            1,        // maxBeamSize
+        );
+        if status != cudnn_sys::cudnnStatus_t::CUDNN_STATUS_SUCCESS {
+            cudnn_sys::cudnnDestroyAttnDescriptor(attn_desc);
+            return Err(cudnn_status_err(status, "set attn desc"));
+        }
+
+        // --- Get buffer sizes ---
+        let mut weight_size: usize = 0;
+        let mut workspace_size: usize = 0;
+        let mut reserve_size: usize = 0;
+        let status = cudnn_sys::cudnnGetMultiHeadAttnBuffers(
+            raw_handle,
+            attn_desc,
+            &mut weight_size,
+            &mut workspace_size,
+            &mut reserve_size,
+        );
+        if status != cudnn_sys::cudnnStatus_t::CUDNN_STATUS_SUCCESS {
+            cudnn_sys::cudnnDestroyAttnDescriptor(attn_desc);
+            return Err(cudnn_status_err(status, "get buffers"));
+        }
+
+        // --- Create SeqData descriptors ---
+        // SeqData layout: [batch, beam=1, seq_len, vec_dim]
+        // axes order: [BATCH, BEAM, TIME, VECT]
+        let axes = [
+            cudnn_sys::cudnnSeqDataAxis_t::CUDNN_SEQDATA_BATCH_DIM,
+            cudnn_sys::cudnnSeqDataAxis_t::CUDNN_SEQDATA_BEAM_DIM,
+            cudnn_sys::cudnnSeqDataAxis_t::CUDNN_SEQDATA_TIME_DIM,
+            cudnn_sys::cudnnSeqDataAxis_t::CUDNN_SEQDATA_VECT_DIM,
+        ];
+
+        let q_dim_a = [batch, 1, seq_q, q_size]; // [B, beam=1, S_q, H*D]
+        let k_dim_a = [batch, 1, seq_k, k_size];
+        let v_dim_a = [batch, 1, seq_k, v_size];
+        let o_dim_a = [batch, 1, seq_q, q_size]; // output same as Q layout
+
+        // Sequence lengths: all sequences have the same length
+        let seq_lengths_q: Vec<c_int> = vec![seq_q; batch as usize];
+        let seq_lengths_k: Vec<c_int> = vec![seq_k; batch as usize];
+
+        let padding_fill: f32 = 0.0;
+
+        let mut q_desc: cudnn_sys::cudnnSeqDataDescriptor_t = ptr::null_mut();
+        let mut k_desc: cudnn_sys::cudnnSeqDataDescriptor_t = ptr::null_mut();
+        let mut v_desc: cudnn_sys::cudnnSeqDataDescriptor_t = ptr::null_mut();
+        let mut o_desc: cudnn_sys::cudnnSeqDataDescriptor_t = ptr::null_mut();
+
+        macro_rules! create_seq_desc {
+            ($desc:expr, $dims:expr, $seq_lens:expr) => {
+                let s = cudnn_sys::cudnnCreateSeqDataDescriptor(&mut $desc);
+                if s != cudnnStatus_t::CUDNN_STATUS_SUCCESS {
+                    cudnn_sys::cudnnDestroyAttnDescriptor(attn_desc);
+                    return Err(cudnn_status_err(s, "create seq desc"));
+                }
+                let s = cudnn_sys::cudnnSetSeqDataDescriptor(
+                    $desc,
+                    cudnn_sys::cudnnDataType_t::CUDNN_DATA_FLOAT,
+                    4, // nbDims
+                    $dims.as_ptr(),
+                    axes.as_ptr(),
+                    $seq_lens.len(),
+                    $seq_lens.as_ptr(),
+                    &padding_fill as *const f32 as *mut c_void,
+                );
+                if s != cudnnStatus_t::CUDNN_STATUS_SUCCESS {
+                    cudnn_sys::cudnnDestroyAttnDescriptor(attn_desc);
+                    return Err(cudnn_status_err(s, "set seq desc"));
+                }
+            };
+        }
+
+        create_seq_desc!(q_desc, q_dim_a, seq_lengths_q);
+        create_seq_desc!(k_desc, k_dim_a, seq_lengths_k);
+        create_seq_desc!(v_desc, v_dim_a, seq_lengths_k);
+        create_seq_desc!(o_desc, o_dim_a, seq_lengths_q);
+
+        // --- Allocate workspace, weights (should be 0 with no projections), reserve ---
+        let mut workspace: CudaSlice<u8> = if workspace_size > 0 {
+            stream.alloc_zeros::<u8>(workspace_size).map_err(driver_err)?
+        } else {
+            stream.alloc_zeros::<u8>(1).map_err(driver_err)?
+        };
+
+        let weights: CudaSlice<u8> = if weight_size > 0 {
+            stream.alloc_zeros::<u8>(weight_size).map_err(driver_err)?
+        } else {
+            stream.alloc_zeros::<u8>(1).map_err(driver_err)?
+        };
+
+        let mut reserve: CudaSlice<u8> = if reserve_size > 0 {
+            stream.alloc_zeros::<u8>(reserve_size).map_err(driver_err)?
+        } else {
+            stream.alloc_zeros::<u8>(1).map_err(driver_err)?
+        };
+
+        // Allocate output
+        let out_elems = (batch as usize) * (num_heads as usize)
+            * (seq_q as usize) * (head_dim as usize);
+        let mut output = stream.alloc_zeros::<f32>(out_elems).map_err(driver_err)?;
+
+        // Device sequence lengths
+        let dev_seq_q = stream.memcpy_stod(&seq_lengths_q).map_err(driver_err)?;
+        let dev_seq_k = stream.memcpy_stod(&seq_lengths_k).map_err(driver_err)?;
+
+        // Window indices: attend to all positions
+        let lo_win: Vec<c_int> = vec![0; seq_q as usize];
+        let hi_win: Vec<c_int> = if cfg.causal {
+            // Causal: each query position i attends to keys [0, i]
+            (0..seq_q).collect()
+        } else {
+            // Full attention: attend to all key positions
+            vec![seq_k - 1; seq_q as usize]
+        };
+
+        // --- Launch cudnnMultiHeadAttnForward ---
+        // Note: Q/K/V data must be in [B, beam=1, S, H*D] layout.
+        // Our input is [B, H, S, D] — we need to reinterpret.
+        // Since cuDNN expects [B, 1, S, H*D] which is the same memory layout
+        // as [B, H, S, D] when viewed contiguously, this works directly.
+        let q_ptr = q.as_f32().device_ptr().0 as *const c_void;
+        let k_ptr = k.as_f32().device_ptr().0 as *const c_void;
+        let v_ptr = v.as_f32().device_ptr().0 as *const c_void;
+
+        let status = cudnn_sys::cudnnMultiHeadAttnForward(
+            raw_handle,
+            attn_desc,
+            -1, // currIdx = -1 means process all time steps at once
+            lo_win.as_ptr(),
+            hi_win.as_ptr(),
+            dev_seq_q.device_ptr().0 as *const c_int,
+            dev_seq_k.device_ptr().0 as *const c_int,
+            q_desc,
+            q_ptr,
+            ptr::null(), // residuals (no residual connection)
+            k_desc,
+            k_ptr,
+            v_desc,
+            v_ptr,
+            o_desc,
+            output.device_ptr_mut().0 as *mut c_void,
+            if weight_size > 0 { weight_size } else { 0 },
+            if weight_size > 0 {
+                weights.device_ptr().0 as *const c_void
+            } else {
+                ptr::null()
+            },
+            if workspace_size > 0 { workspace_size } else { 0 },
+            if workspace_size > 0 {
+                workspace.device_ptr_mut().0 as *mut c_void
+            } else {
+                ptr::null_mut()
+            },
+            if reserve_size > 0 { reserve_size } else { 0 },
+            if reserve_size > 0 {
+                reserve.device_ptr_mut().0 as *mut c_void
+            } else {
+                ptr::null_mut()
+            },
+        );
+
+        // Clean up descriptors
+        cudnn_sys::cudnnDestroySeqDataDescriptor(q_desc);
+        cudnn_sys::cudnnDestroySeqDataDescriptor(k_desc);
+        cudnn_sys::cudnnDestroySeqDataDescriptor(v_desc);
+        cudnn_sys::cudnnDestroySeqDataDescriptor(o_desc);
+        cudnn_sys::cudnnDestroyAttnDescriptor(attn_desc);
+
+        if status != cudnn_sys::cudnnStatus_t::CUDNN_STATUS_SUCCESS {
+            return Err(cudnn_status_err(status, "forward"));
+        }
+
+        Ok(CudaStorage::F32(output))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Path 2: cuBLAS gemm + cuDNN softmax (fallback)
+// ---------------------------------------------------------------------------
+
+/// Attention using cuBLAS batched gemm + cuDNN softmax.
+///
+/// Used as fallback when cuDNN MHA is unavailable or when a mask is needed.
+#[allow(clippy::too_many_arguments)]
+fn attention_cublas_softmax(
     module: &Arc<CudaModule>,
     blas: &Arc<CudaBlas>,
     stream: &Arc<CudaStream>,
@@ -67,7 +371,6 @@ pub fn attention(
 
     let q_dims = q_shape.dims();
     let k_dims = k_shape.dims();
-    let _v_dims = v_shape.dims();
 
     // Support both 3-D [B*H, S, D] and 4-D [B, H, S, D]
     let (bh, seq_q, head_dim) = if q_dims.len() == 4 {
@@ -95,14 +398,8 @@ pub fn attention(
     // -----------------------------------------------------------------------
     // Step 1: scores = Q * K^T / sqrt(d_k)  -->  [bh, seq_q, seq_k]
     // -----------------------------------------------------------------------
-    // Row-major: C[seq_q, seq_k] = Q[seq_q, head_dim] * K^T[head_dim, seq_k]
-    // cuBLAS col-major trick:
-    //   C_col = K_col^T * Q_col
-    //   K_col = K viewed col-major = [head_dim, seq_k], so K_col^T = [seq_k, head_dim]
-    //   Q_col = Q viewed col-major = [head_dim, seq_q]
-    //   C_col[seq_k, seq_q] = K_col^T[seq_k, head_dim] * Q_col[head_dim, seq_q]
-    //   -> gemm(T, N, seq_k, seq_q, head_dim, scale, K, head_dim, Q, head_dim, 0, C, seq_k)
-
+    // Row-major C = Q * K^T is computed via cuBLAS col-major as:
+    //   gemm(T, N, seq_k, seq_q, head_dim, scale, K, head_dim, Q, head_dim, 0, C, seq_k)
     let m_ci = seq_k as c_int;
     let n_ci = seq_q as c_int;
     let k_ci = head_dim as c_int;
@@ -125,10 +422,10 @@ pub fn attention(
                 n: n_ci,
                 k: k_ci,
                 alpha: scale,
-                lda: k_ci, // leading dim of K in col-major (head_dim)
-                ldb: k_ci, // leading dim of Q in col-major (head_dim)
+                lda: k_ci,
+                ldb: k_ci,
                 beta: 0.0f32,
-                ldc: m_ci, // leading dim of scores in col-major (seq_k)
+                ldc: m_ci,
             },
             batch_size: bh as c_int,
             stride_a: stride_k,
@@ -149,10 +446,7 @@ pub fn attention(
     // Step 2 (optional): add mask
     // -----------------------------------------------------------------------
     if let Some(mask_storage) = mask {
-        let func = module
-            .load_function("add_f32")
-            .map_err(driver_err)?;
-
+        let func = module.load_function("add_f32").map_err(driver_err)?;
         let n = scores_elems as u32;
         let cfg_launch = LaunchConfig {
             grid_dim: ((n + 255) / 256, 1, 1),
@@ -182,14 +476,12 @@ pub fn attention(
     // Step 3: apply causal mask if needed
     // -----------------------------------------------------------------------
     if cfg.causal && seq_q > 1 {
-        // Generate a causal mask on host and add it.
         let mut causal_mask = vec![0.0f32; seq_q * seq_k];
         for i in 0..seq_q {
             for j in (i + 1)..seq_k {
                 causal_mask[i * seq_k + j] = f32::NEG_INFINITY;
             }
         }
-        // Broadcast to all batch*heads via host round-trip.
         let mut scores_host: Vec<f32> = stream.memcpy_dtov(&scores).map_err(driver_err)?;
         for b in 0..bh {
             let base = b * seq_q * seq_k;
@@ -203,7 +495,7 @@ pub fn attention(
     }
 
     // -----------------------------------------------------------------------
-    // Step 4: Softmax over the last dimension (seq_k)
+    // Step 4: Softmax via cuDNN
     // -----------------------------------------------------------------------
     let mut attn_weights = stream
         .alloc_zeros::<f32>(scores_elems)
@@ -211,9 +503,6 @@ pub fn attention(
 
     {
         let cudnn_handle = Cudnn::new(stream.clone()).map_err(cudnn_err)?;
-
-        // Treat as 4-D: [bh*seq_q, seq_k, 1, 1] with Instance mode
-        // Instance mode softmaxes across the C dimension (seq_k here).
         let n_softmax = (bh * seq_q) as i32;
         let c_softmax = seq_k as i32;
 
@@ -256,13 +545,6 @@ pub fn attention(
     // -----------------------------------------------------------------------
     // Step 5: output = attn_weights * V  -->  [bh, seq_q, head_dim]
     // -----------------------------------------------------------------------
-    // Row-major: O[seq_q, head_dim] = W[seq_q, seq_k] * V[seq_k, head_dim]
-    // cuBLAS col-major: O_col = V_col * W_col
-    //   V_col = V viewed col-major = [head_dim, seq_k]
-    //   W_col = W viewed col-major = [seq_k, seq_q]
-    //   O_col[head_dim, seq_q] = V_col * W_col
-    //   -> gemm(N, N, head_dim, seq_q, seq_k, 1, V, head_dim, W, seq_k, 0, O, head_dim)
-
     let out_elems = bh * seq_q * head_dim;
     let mut output = stream.alloc_zeros::<f32>(out_elems).map_err(driver_err)?;
 
