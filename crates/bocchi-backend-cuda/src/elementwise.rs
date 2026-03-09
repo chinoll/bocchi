@@ -4,6 +4,10 @@
 //! obtains the kernel function, and launches it with the appropriate
 //! grid/block configuration.
 //!
+//! F16/BF16 operations dispatch to native half-precision PTX kernels that
+//! load in native format, compute in f32 registers, and store back in
+//! native format -- no separate cast buffers are allocated.
+//!
 //! cudarc 0.16 API:
 //!   - `ctx.load_module(Ptx::from_src(ptx_string))` -> `Arc<CudaModule>`
 //!   - `module.load_function("name")` -> `CudaFunction`
@@ -31,39 +35,13 @@ fn launch_cfg(n: u32) -> LaunchConfig {
     }
 }
 
-/// Cast storage to f32 if needed, returning (f32_storage, true) if a cast was performed,
-/// or (original_ref, false) if already f32.
-fn ensure_f32(
-    stream: &Arc<CudaStream>,
-    storage: &CudaStorage,
-    dtype: DType,
-) -> Result<(CudaStorage, bool)> {
+/// Return the kernel name suffix for a given dtype.
+fn dtype_suffix(dtype: DType) -> &'static str {
     match dtype {
-        DType::F32 => {
-            // Clone the storage so we have an owned value
-            Ok((crate::memory::clone_storage(stream, storage)?, false))
-        }
-        DType::F16 | DType::BF16 => {
-            let f32_storage = crate::memory::cast(stream, storage, dtype, DType::F32)?;
-            Ok((f32_storage, true))
-        }
-        other => Err(BocchiError::BackendError(format!(
-            "unsupported dtype for elementwise op: {other}"
-        ))),
-    }
-}
-
-/// Cast f32 result back to the original dtype if needed.
-fn cast_back(
-    stream: &Arc<CudaStream>,
-    storage: CudaStorage,
-    target_dtype: DType,
-    was_cast: bool,
-) -> Result<CudaStorage> {
-    if was_cast {
-        crate::memory::cast(stream, &storage, DType::F32, target_dtype)
-    } else {
-        Ok(storage)
+        DType::F32 => "f32",
+        DType::F16 => "f16",
+        DType::BF16 => "bf16",
+        _ => "unsupported",
     }
 }
 
@@ -72,7 +50,7 @@ fn cast_back(
 // ---------------------------------------------------------------------------
 
 macro_rules! impl_unary {
-    ($fn_name:ident, $kernel_name:expr) => {
+    ($fn_name:ident, $kernel_base:expr) => {
         pub fn $fn_name(
             module: &Arc<CudaModule>,
             stream: &Arc<CudaStream>,
@@ -80,45 +58,80 @@ macro_rules! impl_unary {
             shape: &Shape,
             dtype: DType,
         ) -> Result<CudaStorage> {
-            let (a_f32, was_cast) = ensure_f32(stream, a, dtype)?;
             let n = shape.num_elements() as u32;
-            let input = a_f32.as_f32();
-            let mut output = stream.alloc_zeros::<f32>(n as usize).map_err(driver_err)?;
-
-            let func = module
-                .load_function($kernel_name)
-                .map_err(driver_err)?;
-
+            let kernel_name = format!("{}_{}", $kernel_base, dtype_suffix(dtype));
+            let func = module.load_function(&kernel_name).map_err(driver_err)?;
             let cfg = launch_cfg(n);
 
-            unsafe {
-                stream
-                    .launch_builder(&func)
-                    .arg(input)
-                    .arg(&mut output)
-                    .arg(&n)
-                    .launch(cfg)
-                    .map_err(driver_err)?;
+            match dtype {
+                DType::F32 => {
+                    let input = a.as_f32();
+                    let mut output = stream.alloc_zeros::<f32>(n as usize).map_err(driver_err)?;
+                    unsafe {
+                        stream
+                            .launch_builder(&func)
+                            .arg(input)
+                            .arg(&mut output)
+                            .arg(&n)
+                            .launch(cfg)
+                            .map_err(driver_err)?;
+                    }
+                    Ok(CudaStorage::F32(output))
+                }
+                DType::F16 => {
+                    let input = a.as_f16();
+                    let mut output = stream
+                        .alloc_zeros::<half::f16>(n as usize)
+                        .map_err(driver_err)?;
+                    unsafe {
+                        stream
+                            .launch_builder(&func)
+                            .arg(input)
+                            .arg(&mut output)
+                            .arg(&n)
+                            .launch(cfg)
+                            .map_err(driver_err)?;
+                    }
+                    Ok(CudaStorage::F16(output))
+                }
+                DType::BF16 => {
+                    let input = a.as_bf16();
+                    let mut output = stream
+                        .alloc_zeros::<half::bf16>(n as usize)
+                        .map_err(driver_err)?;
+                    unsafe {
+                        stream
+                            .launch_builder(&func)
+                            .arg(input)
+                            .arg(&mut output)
+                            .arg(&n)
+                            .launch(cfg)
+                            .map_err(driver_err)?;
+                    }
+                    Ok(CudaStorage::BF16(output))
+                }
+                other => Err(BocchiError::BackendError(format!(
+                    "unsupported dtype for {}: {other}",
+                    $kernel_base
+                ))),
             }
-
-            cast_back(stream, CudaStorage::F32(output), dtype, was_cast)
         }
     };
 }
 
-impl_unary!(neg, "neg_f32");
-impl_unary!(abs, "abs_f32");
-impl_unary!(sqrt, "sqrt_f32");
-impl_unary!(gelu, "gelu_f32");
-impl_unary!(silu, "silu_f32");
-impl_unary!(sigmoid, "sigmoid_f32");
+impl_unary!(neg, "neg");
+impl_unary!(abs, "abs");
+impl_unary!(sqrt, "sqrt");
+impl_unary!(gelu, "gelu");
+impl_unary!(silu, "silu");
+impl_unary!(sigmoid, "sigmoid");
 
 // ---------------------------------------------------------------------------
 // Binary ops  (a*, b*, output*, n)
 // ---------------------------------------------------------------------------
 
 macro_rules! impl_binary {
-    ($fn_name:ident, $kernel_name:expr) => {
+    ($fn_name:ident, $kernel_base:expr) => {
         pub fn $fn_name(
             module: &Arc<CudaModule>,
             stream: &Arc<CudaStream>,
@@ -127,46 +140,86 @@ macro_rules! impl_binary {
             shape: &Shape,
             dtype: DType,
         ) -> Result<CudaStorage> {
-            let (a_f32, was_cast) = ensure_f32(stream, a, dtype)?;
-            let (b_f32, _) = ensure_f32(stream, b, dtype)?;
             let n = shape.num_elements() as u32;
-            let a_data = a_f32.as_f32();
-            let b_data = b_f32.as_f32();
-            let mut output = stream.alloc_zeros::<f32>(n as usize).map_err(driver_err)?;
-
-            let func = module
-                .load_function($kernel_name)
-                .map_err(driver_err)?;
-
+            let kernel_name = format!("{}_{}", $kernel_base, dtype_suffix(dtype));
+            let func = module.load_function(&kernel_name).map_err(driver_err)?;
             let cfg = launch_cfg(n);
 
-            unsafe {
-                stream
-                    .launch_builder(&func)
-                    .arg(a_data)
-                    .arg(b_data)
-                    .arg(&mut output)
-                    .arg(&n)
-                    .launch(cfg)
-                    .map_err(driver_err)?;
+            match dtype {
+                DType::F32 => {
+                    let a_data = a.as_f32();
+                    let b_data = b.as_f32();
+                    let mut output = stream
+                        .alloc_zeros::<f32>(n as usize)
+                        .map_err(driver_err)?;
+                    unsafe {
+                        stream
+                            .launch_builder(&func)
+                            .arg(a_data)
+                            .arg(b_data)
+                            .arg(&mut output)
+                            .arg(&n)
+                            .launch(cfg)
+                            .map_err(driver_err)?;
+                    }
+                    Ok(CudaStorage::F32(output))
+                }
+                DType::F16 => {
+                    let a_data = a.as_f16();
+                    let b_data = b.as_f16();
+                    let mut output = stream
+                        .alloc_zeros::<half::f16>(n as usize)
+                        .map_err(driver_err)?;
+                    unsafe {
+                        stream
+                            .launch_builder(&func)
+                            .arg(a_data)
+                            .arg(b_data)
+                            .arg(&mut output)
+                            .arg(&n)
+                            .launch(cfg)
+                            .map_err(driver_err)?;
+                    }
+                    Ok(CudaStorage::F16(output))
+                }
+                DType::BF16 => {
+                    let a_data = a.as_bf16();
+                    let b_data = b.as_bf16();
+                    let mut output = stream
+                        .alloc_zeros::<half::bf16>(n as usize)
+                        .map_err(driver_err)?;
+                    unsafe {
+                        stream
+                            .launch_builder(&func)
+                            .arg(a_data)
+                            .arg(b_data)
+                            .arg(&mut output)
+                            .arg(&n)
+                            .launch(cfg)
+                            .map_err(driver_err)?;
+                    }
+                    Ok(CudaStorage::BF16(output))
+                }
+                other => Err(BocchiError::BackendError(format!(
+                    "unsupported dtype for {}: {other}",
+                    $kernel_base
+                ))),
             }
-
-            cast_back(stream, CudaStorage::F32(output), dtype, was_cast)
         }
     };
 }
 
-impl_binary!(add, "add_f32");
-impl_binary!(sub, "sub_f32");
-impl_binary!(mul, "mul_f32");
-impl_binary!(div, "div_f32");
+impl_binary!(add, "add");
+impl_binary!(sub, "sub");
+impl_binary!(mul, "mul");
+impl_binary!(div, "div");
 
 // ---------------------------------------------------------------------------
 // Scalar ops  (input*, output*, scalar, n)
 // ---------------------------------------------------------------------------
 
 macro_rules! impl_scalar {
-    ($fn_name:ident, $kernel_name:expr) => {
+    ($fn_name:ident, $kernel_base:expr) => {
         pub fn $fn_name(
             module: &Arc<CudaModule>,
             stream: &Arc<CudaStream>,
@@ -175,36 +228,75 @@ macro_rules! impl_scalar {
             shape: &Shape,
             dtype: DType,
         ) -> Result<CudaStorage> {
-            let (a_f32, was_cast) = ensure_f32(stream, a, dtype)?;
             let n = shape.num_elements() as u32;
             let s = scalar as f32;
-            let input = a_f32.as_f32();
-            let mut output = stream.alloc_zeros::<f32>(n as usize).map_err(driver_err)?;
-
-            let func = module
-                .load_function($kernel_name)
-                .map_err(driver_err)?;
-
+            let kernel_name = format!("{}_{}", $kernel_base, dtype_suffix(dtype));
+            let func = module.load_function(&kernel_name).map_err(driver_err)?;
             let cfg = launch_cfg(n);
 
-            unsafe {
-                stream
-                    .launch_builder(&func)
-                    .arg(input)
-                    .arg(&mut output)
-                    .arg(&s)
-                    .arg(&n)
-                    .launch(cfg)
-                    .map_err(driver_err)?;
+            match dtype {
+                DType::F32 => {
+                    let input = a.as_f32();
+                    let mut output = stream
+                        .alloc_zeros::<f32>(n as usize)
+                        .map_err(driver_err)?;
+                    unsafe {
+                        stream
+                            .launch_builder(&func)
+                            .arg(input)
+                            .arg(&mut output)
+                            .arg(&s)
+                            .arg(&n)
+                            .launch(cfg)
+                            .map_err(driver_err)?;
+                    }
+                    Ok(CudaStorage::F32(output))
+                }
+                DType::F16 => {
+                    let input = a.as_f16();
+                    let mut output = stream
+                        .alloc_zeros::<half::f16>(n as usize)
+                        .map_err(driver_err)?;
+                    unsafe {
+                        stream
+                            .launch_builder(&func)
+                            .arg(input)
+                            .arg(&mut output)
+                            .arg(&s)
+                            .arg(&n)
+                            .launch(cfg)
+                            .map_err(driver_err)?;
+                    }
+                    Ok(CudaStorage::F16(output))
+                }
+                DType::BF16 => {
+                    let input = a.as_bf16();
+                    let mut output = stream
+                        .alloc_zeros::<half::bf16>(n as usize)
+                        .map_err(driver_err)?;
+                    unsafe {
+                        stream
+                            .launch_builder(&func)
+                            .arg(input)
+                            .arg(&mut output)
+                            .arg(&s)
+                            .arg(&n)
+                            .launch(cfg)
+                            .map_err(driver_err)?;
+                    }
+                    Ok(CudaStorage::BF16(output))
+                }
+                other => Err(BocchiError::BackendError(format!(
+                    "unsupported dtype for {}: {other}",
+                    $kernel_base
+                ))),
             }
-
-            cast_back(stream, CudaStorage::F32(output), dtype, was_cast)
         }
     };
 }
 
-impl_scalar!(add_scalar, "add_scalar_f32");
-impl_scalar!(mul_scalar, "mul_scalar_f32");
+impl_scalar!(add_scalar, "add_scalar");
+impl_scalar!(mul_scalar, "mul_scalar");
 
 // ---------------------------------------------------------------------------
 // Reduce: sum along a dimension
@@ -220,11 +312,6 @@ pub fn sum(
     dtype: DType,
     dim: usize,
 ) -> Result<CudaStorage> {
-    if dtype != DType::F32 {
-        let (a_f32, _) = ensure_f32(stream, a, dtype)?;
-        let result = sum(module, stream, &a_f32, shape, DType::F32, dim)?;
-        return crate::memory::cast(stream, &result, DType::F32, dtype);
-    }
     let dims = shape.dims();
     if dim >= dims.len() {
         return Err(BocchiError::InvalidShape(format!(
@@ -238,39 +325,81 @@ pub fn sum(
 
     if tail_size != 1 {
         // Non-last-dim reduction: download, compute on CPU, re-upload.
-        return sum_host_fallback(stream, a, shape, dim);
+        return sum_host_fallback(stream, a, shape, dim, dtype);
     }
 
     let n = outer_size as u32;
-    let input = a.as_f32();
-    let mut output = stream.alloc_zeros::<f32>(outer_size).map_err(driver_err)?;
-
-    let func = module
-        .load_function("sum_reduce_f32")
-        .map_err(driver_err)?;
-
+    let kernel_name = format!("sum_reduce_{}", dtype_suffix(dtype));
+    let func = module.load_function(&kernel_name).map_err(driver_err)?;
     let cfg = launch_cfg(n);
 
-    unsafe {
-        stream
-            .launch_builder(&func)
-            .arg(input)
-            .arg(&mut output)
-            .arg(&(inner_size as u32))
-            .arg(&(outer_size as u32))
-            .launch(cfg)
-            .map_err(driver_err)?;
+    match dtype {
+        DType::F32 => {
+            let input = a.as_f32();
+            let mut output = stream
+                .alloc_zeros::<f32>(outer_size)
+                .map_err(driver_err)?;
+            unsafe {
+                stream
+                    .launch_builder(&func)
+                    .arg(input)
+                    .arg(&mut output)
+                    .arg(&(inner_size as u32))
+                    .arg(&(outer_size as u32))
+                    .launch(cfg)
+                    .map_err(driver_err)?;
+            }
+            Ok(CudaStorage::F32(output))
+        }
+        DType::F16 => {
+            let input = a.as_f16();
+            let mut output = stream
+                .alloc_zeros::<half::f16>(outer_size)
+                .map_err(driver_err)?;
+            unsafe {
+                stream
+                    .launch_builder(&func)
+                    .arg(input)
+                    .arg(&mut output)
+                    .arg(&(inner_size as u32))
+                    .arg(&(outer_size as u32))
+                    .launch(cfg)
+                    .map_err(driver_err)?;
+            }
+            Ok(CudaStorage::F16(output))
+        }
+        DType::BF16 => {
+            let input = a.as_bf16();
+            let mut output = stream
+                .alloc_zeros::<half::bf16>(outer_size)
+                .map_err(driver_err)?;
+            unsafe {
+                stream
+                    .launch_builder(&func)
+                    .arg(input)
+                    .arg(&mut output)
+                    .arg(&(inner_size as u32))
+                    .arg(&(outer_size as u32))
+                    .launch(cfg)
+                    .map_err(driver_err)?;
+            }
+            Ok(CudaStorage::BF16(output))
+        }
+        other => Err(BocchiError::BackendError(format!(
+            "unsupported dtype for sum_reduce: {other}"
+        ))),
     }
-
-    Ok(CudaStorage::F32(output))
 }
 
 /// Fallback: download, sum on CPU, re-upload.
+/// Works for all dtypes by converting to f32 on host, computing, then
+/// re-uploading in the original dtype.
 fn sum_host_fallback(
     stream: &Arc<CudaStream>,
     a: &CudaStorage,
     shape: &Shape,
     dim: usize,
+    dtype: DType,
 ) -> Result<CudaStorage> {
     let data: Vec<f32> = crate::memory::to_host_f32(stream, a)?;
     let dims = shape.dims();
@@ -293,7 +422,31 @@ fn sum_host_fallback(
         }
     }
 
-    crate::memory::from_host_f32(stream, &out)
+    upload_f32_as_dtype(stream, &out, dtype)
+}
+
+/// Upload an f32 host buffer to device in the given dtype.
+fn upload_f32_as_dtype(
+    stream: &Arc<CudaStream>,
+    data: &[f32],
+    dtype: DType,
+) -> Result<CudaStorage> {
+    match dtype {
+        DType::F32 => crate::memory::from_host_f32(stream, data),
+        DType::F16 => {
+            let converted: Vec<half::f16> =
+                data.iter().map(|&v| half::f16::from_f32(v)).collect();
+            crate::memory::from_host_f16(stream, &converted)
+        }
+        DType::BF16 => {
+            let converted: Vec<half::bf16> =
+                data.iter().map(|&v| half::bf16::from_f32(v)).collect();
+            crate::memory::from_host_bf16(stream, &converted)
+        }
+        other => Err(BocchiError::BackendError(format!(
+            "upload_f32_as_dtype: unsupported dtype {other}"
+        ))),
+    }
 }
 
 /// Mean reduction along `dim`.
@@ -341,12 +494,6 @@ pub fn transpose(
     dim1: usize,
     dtype: DType,
 ) -> Result<CudaStorage> {
-    if dtype != DType::F32 {
-        let (s_f32, _) = ensure_f32(stream, storage, dtype)?;
-        let result = transpose(module, stream, &s_f32, shape, dim0, dim1, DType::F32)?;
-        return crate::memory::cast(stream, &result, DType::F32, dtype);
-    }
-
     let dims = shape.dims();
     let rank = dims.len();
     if dim0 >= rank || dim1 >= rank {
@@ -381,31 +528,73 @@ pub fn transpose(
         .memcpy_stod(&src_strides_perm)
         .map_err(driver_err)?;
 
-    let input = storage.as_f32();
-    let mut output = stream.alloc_zeros::<f32>(total).map_err(driver_err)?;
-
-    let func = module
-        .load_function("transpose_f32")
-        .map_err(driver_err)?;
+    let kernel_name = format!("transpose_{}", dtype_suffix(dtype));
+    let func = module.load_function(&kernel_name).map_err(driver_err)?;
 
     let n = total as u32;
     let cfg = launch_cfg(n);
     let nd = rank as u32;
 
-    unsafe {
-        stream
-            .launch_builder(&func)
-            .arg(input)
-            .arg(&mut output)
-            .arg(&n)
-            .arg(&nd)
-            .arg(&dst_strides_dev)
-            .arg(&src_strides_perm_dev)
-            .launch(cfg)
-            .map_err(driver_err)?;
+    match dtype {
+        DType::F32 => {
+            let input = storage.as_f32();
+            let mut output = stream.alloc_zeros::<f32>(total).map_err(driver_err)?;
+            unsafe {
+                stream
+                    .launch_builder(&func)
+                    .arg(input)
+                    .arg(&mut output)
+                    .arg(&n)
+                    .arg(&nd)
+                    .arg(&dst_strides_dev)
+                    .arg(&src_strides_perm_dev)
+                    .launch(cfg)
+                    .map_err(driver_err)?;
+            }
+            Ok(CudaStorage::F32(output))
+        }
+        DType::F16 => {
+            let input = storage.as_f16();
+            let mut output = stream
+                .alloc_zeros::<half::f16>(total)
+                .map_err(driver_err)?;
+            unsafe {
+                stream
+                    .launch_builder(&func)
+                    .arg(input)
+                    .arg(&mut output)
+                    .arg(&n)
+                    .arg(&nd)
+                    .arg(&dst_strides_dev)
+                    .arg(&src_strides_perm_dev)
+                    .launch(cfg)
+                    .map_err(driver_err)?;
+            }
+            Ok(CudaStorage::F16(output))
+        }
+        DType::BF16 => {
+            let input = storage.as_bf16();
+            let mut output = stream
+                .alloc_zeros::<half::bf16>(total)
+                .map_err(driver_err)?;
+            unsafe {
+                stream
+                    .launch_builder(&func)
+                    .arg(input)
+                    .arg(&mut output)
+                    .arg(&n)
+                    .arg(&nd)
+                    .arg(&dst_strides_dev)
+                    .arg(&src_strides_perm_dev)
+                    .launch(cfg)
+                    .map_err(driver_err)?;
+            }
+            Ok(CudaStorage::BF16(output))
+        }
+        other => Err(BocchiError::BackendError(format!(
+            "unsupported dtype for transpose: {other}"
+        ))),
     }
-
-    Ok(CudaStorage::F32(output))
 }
 
 // ---------------------------------------------------------------------------
@@ -413,6 +602,8 @@ pub fn transpose(
 // ---------------------------------------------------------------------------
 
 /// Concatenate multiple storages along `dim`.
+/// Uses a host round-trip for all dtypes. For f16/bf16, data is downloaded
+/// to f32, concatenated on CPU, then re-uploaded in the original dtype.
 pub fn cat(
     stream: &Arc<CudaStream>,
     storages: &[&CudaStorage],
@@ -420,15 +611,6 @@ pub fn cat(
     dim: usize,
     dtype: DType,
 ) -> Result<CudaStorage> {
-    if dtype != DType::F32 {
-        // Cast all inputs to f32, cat, then cast back
-        let f32_storages: Vec<CudaStorage> = storages.iter()
-            .map(|s| crate::memory::cast(stream, s, dtype, DType::F32))
-            .collect::<Result<Vec<_>>>()?;
-        let f32_refs: Vec<&CudaStorage> = f32_storages.iter().collect();
-        let result = cat(stream, &f32_refs, shapes, dim, DType::F32)?;
-        return crate::memory::cast(stream, &result, DType::F32, dtype);
-    }
     if storages.is_empty() {
         return Err(BocchiError::InvalidShape("cat: empty input list".into()));
     }
@@ -449,7 +631,7 @@ pub fn cat(
     out_dims[dim] = total_dim;
     let out_total: usize = out_dims.iter().product();
 
-    // Host round-trip for simplicity.
+    // Host round-trip: download all as f32
     let mut all_data: Vec<Vec<f32>> = Vec::with_capacity(storages.len());
     for s in storages {
         all_data.push(crate::memory::to_host_f32(stream, s)?);
@@ -473,7 +655,7 @@ pub fn cat(
         }
     }
 
-    crate::memory::from_host_f32(stream, &out)
+    upload_f32_as_dtype(stream, &out, dtype)
 }
 
 // ---------------------------------------------------------------------------
@@ -481,6 +663,7 @@ pub fn cat(
 // ---------------------------------------------------------------------------
 
 /// Split storage into `chunks` pieces along `dim`.
+/// Uses a host round-trip for all dtypes.
 pub fn chunk(
     stream: &Arc<CudaStream>,
     storage: &CudaStorage,
@@ -489,13 +672,6 @@ pub fn chunk(
     dim: usize,
     dtype: DType,
 ) -> Result<Vec<CudaStorage>> {
-    if dtype != DType::F32 {
-        let (s_f32, _) = ensure_f32(stream, storage, dtype)?;
-        let results_f32 = chunk(stream, &s_f32, shape, chunks, dim, DType::F32)?;
-        return results_f32.into_iter()
-            .map(|r| crate::memory::cast(stream, &r, DType::F32, dtype))
-            .collect::<Result<Vec<_>>>();
-    }
     let dims = shape.dims();
     if dim >= dims.len() {
         return Err(BocchiError::InvalidShape(format!(
@@ -535,7 +711,7 @@ pub fn chunk(
                 .copy_from_slice(&data[src_start..src_start + len]);
         }
 
-        results.push(crate::memory::from_host_f32(stream, &chunk_data)?);
+        results.push(upload_f32_as_dtype(stream, &chunk_data, dtype)?);
         offset += this_chunk;
     }
 
@@ -550,6 +726,6 @@ pub fn chunk(
 pub fn load_elementwise_module(
     ctx: &Arc<cudarc::driver::CudaContext>,
 ) -> Result<Arc<CudaModule>> {
-    let ptx = Ptx::from_src(kernels::ELEMENTWISE_PTX);
+    let ptx = Ptx::from_src(kernels::full_elementwise_ptx());
     ctx.load_module(ptx).map_err(driver_err)
 }

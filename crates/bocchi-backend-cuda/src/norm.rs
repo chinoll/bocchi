@@ -8,6 +8,10 @@
 //! - **group_norm**: For NCHW input, channels are divided into `num_groups`
 //!   groups. Each (batch, group) pair is normalized independently, then
 //!   per-channel weight and bias are applied.
+//!
+//! F16/BF16 operations dispatch to native half-precision PTX kernels that
+//! load in native format, accumulate in f32 registers, and store back in
+//! native format -- no separate cast buffers are allocated.
 
 use std::sync::Arc;
 
@@ -24,6 +28,16 @@ fn launch_cfg(n: u32) -> LaunchConfig {
         grid_dim: ((n + BLOCK_SIZE - 1) / BLOCK_SIZE, 1, 1),
         block_dim: (BLOCK_SIZE, 1, 1),
         shared_mem_bytes: 0,
+    }
+}
+
+/// Return the kernel name suffix for a given dtype.
+fn dtype_suffix(dtype: DType) -> &'static str {
+    match dtype {
+        DType::F32 => "f32",
+        DType::F16 => "f16",
+        DType::BF16 => "bf16",
+        _ => "unsupported",
     }
 }
 
@@ -46,12 +60,6 @@ pub fn layer_norm(
     eps: f64,
     dtype: DType,
 ) -> Result<CudaStorage> {
-    if dtype != DType::F32 {
-        return Err(BocchiError::BackendError(format!(
-            "layer_norm: only f32 supported, got {dtype}"
-        )));
-    }
-
     let total = input_shape.num_elements();
     let norm_size = weight.len();
     if norm_size == 0 || total % norm_size != 0 {
@@ -61,34 +69,85 @@ pub fn layer_norm(
     }
     let n_rows = (total / norm_size) as u32;
 
-    let in_data = input.as_f32();
-    let w_data = weight.as_f32();
-    let b_data = bias.as_f32();
-    let mut output = stream.alloc_zeros::<f32>(total).map_err(driver_err)?;
-
-    let func = module
-        .load_function("layer_norm_f32")
-        .map_err(driver_err)?;
+    let kernel_name = format!("layer_norm_{}", dtype_suffix(dtype));
+    let func = module.load_function(&kernel_name).map_err(driver_err)?;
 
     let cfg = launch_cfg(n_rows);
     let norm_size_u32 = norm_size as u32;
     let eps_f32 = eps as f32;
 
-    unsafe {
-        stream
-            .launch_builder(&func)
-            .arg(in_data)
-            .arg(w_data)
-            .arg(b_data)
-            .arg(&mut output)
-            .arg(&n_rows)
-            .arg(&norm_size_u32)
-            .arg(&eps_f32)
-            .launch(cfg)
-            .map_err(driver_err)?;
-    }
+    match dtype {
+        DType::F32 => {
+            let in_data = input.as_f32();
+            let w_data = weight.as_f32();
+            let b_data = bias.as_f32();
+            let mut output = stream.alloc_zeros::<f32>(total).map_err(driver_err)?;
 
-    Ok(CudaStorage::F32(output))
+            unsafe {
+                stream
+                    .launch_builder(&func)
+                    .arg(in_data)
+                    .arg(w_data)
+                    .arg(b_data)
+                    .arg(&mut output)
+                    .arg(&n_rows)
+                    .arg(&norm_size_u32)
+                    .arg(&eps_f32)
+                    .launch(cfg)
+                    .map_err(driver_err)?;
+            }
+            Ok(CudaStorage::F32(output))
+        }
+        DType::F16 => {
+            let in_data = input.as_f16();
+            let w_data = weight.as_f16();
+            let b_data = bias.as_f16();
+            let mut output = stream
+                .alloc_zeros::<half::f16>(total)
+                .map_err(driver_err)?;
+
+            unsafe {
+                stream
+                    .launch_builder(&func)
+                    .arg(in_data)
+                    .arg(w_data)
+                    .arg(b_data)
+                    .arg(&mut output)
+                    .arg(&n_rows)
+                    .arg(&norm_size_u32)
+                    .arg(&eps_f32)
+                    .launch(cfg)
+                    .map_err(driver_err)?;
+            }
+            Ok(CudaStorage::F16(output))
+        }
+        DType::BF16 => {
+            let in_data = input.as_bf16();
+            let w_data = weight.as_bf16();
+            let b_data = bias.as_bf16();
+            let mut output = stream
+                .alloc_zeros::<half::bf16>(total)
+                .map_err(driver_err)?;
+
+            unsafe {
+                stream
+                    .launch_builder(&func)
+                    .arg(in_data)
+                    .arg(w_data)
+                    .arg(b_data)
+                    .arg(&mut output)
+                    .arg(&n_rows)
+                    .arg(&norm_size_u32)
+                    .arg(&eps_f32)
+                    .launch(cfg)
+                    .map_err(driver_err)?;
+            }
+            Ok(CudaStorage::BF16(output))
+        }
+        other => Err(BocchiError::BackendError(format!(
+            "layer_norm: unsupported dtype {other}"
+        ))),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -111,12 +170,6 @@ pub fn group_norm(
     eps: f64,
     dtype: DType,
 ) -> Result<CudaStorage> {
-    if dtype != DType::F32 {
-        return Err(BocchiError::BackendError(format!(
-            "group_norm: only f32 supported, got {dtype}"
-        )));
-    }
-
     let dims = input_shape.dims();
     if dims.len() < 2 {
         return Err(BocchiError::InvalidShape(
@@ -137,14 +190,8 @@ pub fn group_norm(
     let total = input_shape.num_elements();
     let total_threads = (batch * num_groups) as u32;
 
-    let in_data = input.as_f32();
-    let w_data = weight.as_f32();
-    let b_data = bias.as_f32();
-    let mut output = stream.alloc_zeros::<f32>(total).map_err(driver_err)?;
-
-    let func = module
-        .load_function("group_norm_f32")
-        .map_err(driver_err)?;
+    let kernel_name = format!("group_norm_{}", dtype_suffix(dtype));
+    let func = module.load_function(&kernel_name).map_err(driver_err)?;
 
     let cfg = launch_cfg(total_threads);
     let batch_u32 = batch as u32;
@@ -153,21 +200,82 @@ pub fn group_norm(
     let num_groups_u32 = num_groups as u32;
     let eps_f32 = eps as f32;
 
-    unsafe {
-        stream
-            .launch_builder(&func)
-            .arg(in_data)
-            .arg(w_data)
-            .arg(b_data)
-            .arg(&mut output)
-            .arg(&batch_u32)
-            .arg(&channels_u32)
-            .arg(&spatial_u32)
-            .arg(&num_groups_u32)
-            .arg(&eps_f32)
-            .launch(cfg)
-            .map_err(driver_err)?;
-    }
+    match dtype {
+        DType::F32 => {
+            let in_data = input.as_f32();
+            let w_data = weight.as_f32();
+            let b_data = bias.as_f32();
+            let mut output = stream.alloc_zeros::<f32>(total).map_err(driver_err)?;
 
-    Ok(CudaStorage::F32(output))
+            unsafe {
+                stream
+                    .launch_builder(&func)
+                    .arg(in_data)
+                    .arg(w_data)
+                    .arg(b_data)
+                    .arg(&mut output)
+                    .arg(&batch_u32)
+                    .arg(&channels_u32)
+                    .arg(&spatial_u32)
+                    .arg(&num_groups_u32)
+                    .arg(&eps_f32)
+                    .launch(cfg)
+                    .map_err(driver_err)?;
+            }
+            Ok(CudaStorage::F32(output))
+        }
+        DType::F16 => {
+            let in_data = input.as_f16();
+            let w_data = weight.as_f16();
+            let b_data = bias.as_f16();
+            let mut output = stream
+                .alloc_zeros::<half::f16>(total)
+                .map_err(driver_err)?;
+
+            unsafe {
+                stream
+                    .launch_builder(&func)
+                    .arg(in_data)
+                    .arg(w_data)
+                    .arg(b_data)
+                    .arg(&mut output)
+                    .arg(&batch_u32)
+                    .arg(&channels_u32)
+                    .arg(&spatial_u32)
+                    .arg(&num_groups_u32)
+                    .arg(&eps_f32)
+                    .launch(cfg)
+                    .map_err(driver_err)?;
+            }
+            Ok(CudaStorage::F16(output))
+        }
+        DType::BF16 => {
+            let in_data = input.as_bf16();
+            let w_data = weight.as_bf16();
+            let b_data = bias.as_bf16();
+            let mut output = stream
+                .alloc_zeros::<half::bf16>(total)
+                .map_err(driver_err)?;
+
+            unsafe {
+                stream
+                    .launch_builder(&func)
+                    .arg(in_data)
+                    .arg(w_data)
+                    .arg(b_data)
+                    .arg(&mut output)
+                    .arg(&batch_u32)
+                    .arg(&channels_u32)
+                    .arg(&spatial_u32)
+                    .arg(&num_groups_u32)
+                    .arg(&eps_f32)
+                    .launch(cfg)
+                    .map_err(driver_err)?;
+            }
+            Ok(CudaStorage::BF16(output))
+        }
+        other => Err(BocchiError::BackendError(format!(
+            "group_norm: unsupported dtype {other}"
+        ))),
+    }
 }
