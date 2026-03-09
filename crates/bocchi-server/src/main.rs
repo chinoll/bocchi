@@ -1,1 +1,32 @@
-fn main() {}
+mod routes;
+mod types;
+
+use axum::routing::{get, post};
+use axum::Router;
+use routes::AppState;
+use std::sync::Arc;
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt::init();
+
+    let state = Arc::new(AppState {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        device: "cpu".to_string(),
+    });
+
+    let app = Router::new()
+        // OpenAI-compatible endpoints
+        .route("/v1/images/generations", post(routes::create_image))
+        .route("/v1/images/edits", post(routes::edit_image))
+        // Bocchi-specific endpoints
+        .route("/bocchi/status", get(routes::status))
+        .route("/health", get(routes::health))
+        .with_state(state);
+
+    let bind_addr = "0.0.0.0:8080";
+    tracing::info!("Bocchi server starting on {}", bind_addr);
+
+    let listener = tokio::net::TcpListener::bind(bind_addr).await.unwrap();
+    axum::serve(listener, app).await.unwrap();
+}
