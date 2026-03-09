@@ -6,5 +6,7 @@
 
 pub mod blocks;
 pub mod model;
+pub mod sdxl;
 
 pub use model::{UNet2DConditionModel, UNetConfig};
+pub use sdxl::SdxlUNetConfig;

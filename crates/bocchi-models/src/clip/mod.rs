@@ -5,9 +5,11 @@
 //! stub tokenizer for sequence preparation.
 
 pub mod model;
+pub mod sdxl;
 pub mod tokenizer;
 
 pub use model::{
     ClipAttention, ClipConfig, ClipEncoderLayer, ClipMLP, ClipTextEmbeddings, ClipTextModel,
 };
+pub use sdxl::{SdxlClipConfig, SdxlDualClip};
 pub use tokenizer::ClipTokenizer;
