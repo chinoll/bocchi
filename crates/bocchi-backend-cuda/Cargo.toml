@@ -5,7 +5,7 @@ edition.workspace = true
 
 [dependencies]
 bocchi-core.workspace = true
-cudarc = { version = "0.16", features = ["cublas", "cudnn"] }
+cudarc = { version = "0.16", features = ["cublas", "cudnn", "f16"] }
 half.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
