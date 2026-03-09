@@ -2,6 +2,8 @@ pub mod backend;
 pub mod cpu_backend;
 pub mod dtype;
 pub mod error;
+pub mod nn;
+pub mod plugins;
 pub mod shape;
 pub mod tensor;
 
