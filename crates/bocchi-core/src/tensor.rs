@@ -68,6 +68,20 @@ impl<B: Backend> Tensor<B> {
         })
     }
 
+    /// Create a tensor from raw backend storage.
+    ///
+    /// This is intended for use by nn modules and other internal code that
+    /// operates at the backend level.
+    pub fn from_storage(storage: B::Storage, shape: Shape, dtype: DType, backend: &B) -> Self {
+        Self {
+            id: next_id(),
+            storage: Arc::new(storage),
+            shape,
+            dtype,
+            backend: backend.clone(),
+        }
+    }
+
     /// Create a tensor filled with zeros.
     pub fn zeros(shape: Shape, dtype: DType, backend: &B) -> Result<Self> {
         let storage = backend.alloc(&shape, dtype)?;
@@ -112,6 +126,11 @@ impl<B: Backend> Tensor<B> {
     /// Reference to the underlying backend.
     pub fn backend(&self) -> &B {
         &self.backend
+    }
+
+    /// Reference to the underlying storage.
+    pub fn storage(&self) -> &B::Storage {
+        &self.storage
     }
 
     // -----------------------------------------------------------------------
@@ -244,6 +263,61 @@ impl<B: Backend> Tensor<B> {
             self.backend
                 .transpose(&self.storage, &self.shape, dim0, dim1, self.dtype)?;
         Ok(self.wrap(storage, new_shape, self.dtype))
+    }
+
+    // -----------------------------------------------------------------------
+    // Broadcasting ops
+    // -----------------------------------------------------------------------
+
+    /// Add `other` to `self` with NumPy-style broadcasting.
+    ///
+    /// Currently supports the common case of adding a 1-D tensor of shape
+    /// `[N]` to a 2-D tensor of shape `[M, N]`, which broadcasts the 1-D
+    /// tensor across the first dimension.
+    pub fn broadcast_add(&self, other: &Self) -> Result<Self> {
+        if self.dtype != other.dtype {
+            return Err(BocchiError::DTypeMismatch {
+                expected: self.dtype,
+                got: other.dtype,
+            });
+        }
+
+        // If shapes already match, fall through to normal add.
+        if self.shape == other.shape {
+            return (self as &Tensor<B>) + (other as &Tensor<B>);
+        }
+
+        // Check broadcast compatibility.
+        if !self.shape.broadcast_compatible(&other.shape) {
+            return Err(BocchiError::ShapeMismatch {
+                expected: self.shape.clone(),
+                got: other.shape.clone(),
+            });
+        }
+
+        // For now, handle the common [M, N] + [N] case by repeating the
+        // smaller tensor M times.
+        let self_dims = self.shape.dims();
+        let other_dims = other.shape.dims();
+
+        if self_dims.len() == 2 && other_dims.len() == 1 && self_dims[1] == other_dims[0] {
+            let m = self_dims[0];
+            let n = self_dims[1];
+            let a_data = self.to_vec_f32()?;
+            let b_data = other.to_vec_f32()?;
+            let mut out = vec![0.0f32; m * n];
+            for i in 0..m {
+                for j in 0..n {
+                    out[i * n + j] = a_data[i * n + j] + b_data[j];
+                }
+            }
+            Tensor::from_vec(out, self.shape.clone(), &self.backend)
+        } else {
+            Err(BocchiError::InvalidShape(format!(
+                "broadcast_add: unsupported shape combination {} and {}",
+                self.shape, other.shape
+            )))
+        }
     }
 
     // -----------------------------------------------------------------------
