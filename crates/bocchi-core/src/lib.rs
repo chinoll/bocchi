@@ -7,6 +7,7 @@ pub mod nn;
 pub mod plugins;
 pub mod shape;
 pub mod tensor;
+pub mod weights;
 
 pub use backend::{AttnConfig, Backend, ConcurrentBackend, Conv2dConfig, TensorId};
 pub use cpu_backend::CpuBackend;
