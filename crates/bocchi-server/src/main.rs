@@ -22,6 +22,15 @@ async fn main() {
         // Bocchi-specific endpoints
         .route("/bocchi/status", get(routes::status))
         .route("/health", get(routes::health))
+        // RL inference endpoints
+        .route("/bocchi/rl/trajectories", post(routes::sample_trajectories))
+        .route("/bocchi/rl/log-probs", post(routes::recompute_log_probs))
+        .route("/bocchi/rl/denoise-to-x0", post(routes::denoise_to_x0))
+        .route("/bocchi/rl/predict", post(routes::predict))
+        // Adapter management
+        .route("/bocchi/adapters/load", post(routes::load_adapter))
+        .route("/bocchi/adapters/unload", post(routes::unload_adapter))
+        .route("/bocchi/adapters", get(routes::list_adapters))
         .with_state(state);
 
     let bind_addr = "0.0.0.0:8080";

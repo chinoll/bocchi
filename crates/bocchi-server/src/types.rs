@@ -71,6 +71,122 @@ pub struct StatusResponse {
     pub queue_size: usize,
 }
 
+// --- RL Trajectory ---
+
+#[derive(Debug, Deserialize)]
+pub struct TrajectoryRequest {
+    pub prompt: String,
+    pub num_trajectories: usize,
+    #[serde(default = "default_inference_steps")]
+    pub num_inference_steps: usize,
+    #[serde(default)]
+    pub noise_strategy: String, // "independent", "shared", "perturbed"
+    #[serde(default)]
+    pub seed: Option<u64>,
+}
+
+fn default_inference_steps() -> usize {
+    20
+}
+
+#[derive(Debug, Serialize)]
+pub struct TrajectoryResponse {
+    pub trajectories: Vec<TrajectorySummary>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TrajectorySummary {
+    pub index: usize,
+    pub total_log_prob: f64,
+    pub num_steps: usize,
+}
+
+// --- Log Prob ---
+
+#[derive(Debug, Deserialize)]
+pub struct LogProbRequest {
+    pub trajectory_id: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LogProbResponse {
+    pub log_probs: Vec<f64>,
+    pub total: f64,
+}
+
+// --- Denoise to x0 ---
+
+#[derive(Debug, Deserialize)]
+pub struct DenoiseToX0Request {
+    pub prompt: String,
+    pub timestep: f64,
+    #[serde(default)]
+    pub decode: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DenoiseToX0Response {
+    pub completed: bool,
+}
+
+// --- Predict ---
+
+#[derive(Debug, Deserialize)]
+pub struct PredictRequest {
+    pub prompt: String,
+    pub timestep: f64,
+    #[serde(default = "default_predict_mode")]
+    pub mode: String, // "noise" or "velocity"
+}
+
+fn default_predict_mode() -> String {
+    "noise".to_string()
+}
+
+#[derive(Debug, Serialize)]
+pub struct PredictResponse {
+    pub mode: String,
+    pub shape: Vec<usize>,
+}
+
+// --- Adapter ---
+
+#[derive(Debug, Deserialize)]
+pub struct LoadAdapterRequest {
+    pub path: String,
+    pub adapter_type: String, // "lora", "loha", "lokr", "oft", "boft"
+    #[serde(default = "default_adapter_scale")]
+    pub scale: f32,
+}
+
+fn default_adapter_scale() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Serialize)]
+pub struct LoadAdapterResponse {
+    pub adapter_id: u64,
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UnloadAdapterRequest {
+    pub adapter_id: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AdapterListResponse {
+    pub adapters: Vec<AdapterEntry>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AdapterEntry {
+    pub id: u64,
+    pub name: String,
+    pub adapter_type: String,
+    pub scale: f32,
+}
+
 /// Parse size string like "512x512" into (width, height)
 pub fn parse_size(size: &str) -> Result<(usize, usize), String> {
     let parts: Vec<&str> = size.split('x').collect();
