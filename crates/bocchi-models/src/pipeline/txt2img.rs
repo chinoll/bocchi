@@ -143,8 +143,8 @@ impl<B: Backend> Txt2ImgPipeline<B> {
         let latent_width = config.width / 8;
         let latent_shape = Shape::new(vec![1, 4, latent_height, latent_width]);
 
-        // TODO: Replace with seeded random noise once a proper RNG is available.
-        let mut latent = Tensor::zeros(latent_shape, DType::F32, &self.backend)?;
+        // Generate initial latent noise from standard normal distribution.
+        let mut latent = Tensor::randn(latent_shape, DType::F32, &self.backend, config.seed)?;
 
         // --- Step 4: Denoising loop ------------------------------------------
         let timesteps = scheduler.timesteps().to_vec();

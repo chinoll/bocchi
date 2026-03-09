@@ -52,6 +52,10 @@ impl SafeTensorsLoader {
                 let halfs: &[half::f16] = bytemuck_cast_slice(raw_data);
                 backend.from_slice_f16(halfs, &shape)?
             }
+            DType::BF16 => {
+                let bfs: &[half::bf16] = bytemuck_cast_slice(raw_data);
+                backend.from_slice_bf16(bfs, &shape)?
+            }
             _ => {
                 return Err(BocchiError::WeightError(format!(
                     "Unsupported dtype {dtype:?} for loading"

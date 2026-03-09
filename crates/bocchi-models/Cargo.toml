@@ -11,3 +11,4 @@ thiserror.workspace = true
 tracing.workspace = true
 image = "0.25"
 regex = "1"
+hf-hub = { version = "0.4", features = ["ureq"] }

@@ -41,9 +41,11 @@ pub fn matmul(
     dtype: DType,
 ) -> Result<CudaStorage> {
     if dtype != DType::F32 {
-        return Err(BocchiError::BackendError(format!(
-            "matmul: only f32 supported, got {dtype}"
-        )));
+        // Cast to f32, multiply, cast back
+        let a_f32 = crate::memory::cast(stream, a, dtype, DType::F32)?;
+        let b_f32 = crate::memory::cast(stream, b, dtype, DType::F32)?;
+        let result = matmul(blas, stream, &a_f32, a_shape, &b_f32, b_shape, DType::F32)?;
+        return crate::memory::cast(stream, &result, DType::F32, dtype);
     }
 
     let a_dims = a_shape.dims();

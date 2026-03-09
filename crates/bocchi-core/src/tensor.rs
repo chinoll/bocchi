@@ -1,6 +1,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+
 use crate::backend::Backend;
 use crate::{BocchiError, DType, Result, Shape};
 
@@ -94,6 +97,45 @@ impl<B: Backend> Tensor<B> {
         })
     }
 
+    /// Create a tensor filled with standard normal random values (mean=0, std=1).
+    ///
+    /// If `seed` is `Some`, a deterministic RNG is used for reproducibility.
+    /// The data is generated as f32 on the host and uploaded to the backend.
+    pub fn randn(shape: Shape, dtype: DType, backend: &B, seed: Option<u64>) -> Result<Self> {
+        let n = shape.num_elements();
+        let mut rng = match seed {
+            Some(s) => StdRng::seed_from_u64(s),
+            None => StdRng::from_os_rng(),
+        };
+        // Box-Muller transform: generate pairs of standard normal samples
+        // from uniform [0,1) samples.
+        let mut data = Vec::with_capacity(n);
+        while data.len() < n {
+            let u1: f64 = rng.random_range(f64::EPSILON..1.0);
+            let u2: f64 = rng.random_range(0.0..std::f64::consts::TAU);
+            let r = (-2.0 * u1.ln()).sqrt();
+            data.push((r * u2.cos()) as f32);
+            if data.len() < n {
+                data.push((r * u2.sin()) as f32);
+            }
+        }
+        let storage = backend.from_slice_f32(&data, &shape)?;
+        // If the target dtype is not f32, cast
+        let (final_storage, final_dtype) = if dtype != DType::F32 {
+            let cast_storage = backend.cast(&storage, DType::F32, dtype)?;
+            (cast_storage, dtype)
+        } else {
+            (storage, DType::F32)
+        };
+        Ok(Self {
+            id: next_id(),
+            storage: Arc::new(final_storage),
+            shape,
+            dtype: final_dtype,
+            backend: backend.clone(),
+        })
+    }
+
     // -----------------------------------------------------------------------
     // Accessors
     // -----------------------------------------------------------------------
@@ -141,6 +183,15 @@ impl<B: Backend> Tensor<B> {
     pub fn to_vec_f32(&self) -> Result<Vec<f32>> {
         self.backend
             .to_vec_f32(&self.storage, &self.shape, self.dtype)
+    }
+
+    /// Cast this tensor to a different dtype.
+    pub fn to_dtype(&self, dtype: DType) -> Result<Self> {
+        if self.dtype == dtype {
+            return Ok(self.clone());
+        }
+        let storage = self.backend.cast(&self.storage, self.dtype, dtype)?;
+        Ok(self.wrap(storage, self.shape.clone(), dtype))
     }
 
     // -----------------------------------------------------------------------

@@ -31,6 +31,42 @@ fn launch_cfg(n: u32) -> LaunchConfig {
     }
 }
 
+/// Cast storage to f32 if needed, returning (f32_storage, true) if a cast was performed,
+/// or (original_ref, false) if already f32.
+fn ensure_f32(
+    stream: &Arc<CudaStream>,
+    storage: &CudaStorage,
+    dtype: DType,
+) -> Result<(CudaStorage, bool)> {
+    match dtype {
+        DType::F32 => {
+            // Clone the storage so we have an owned value
+            Ok((crate::memory::clone_storage(stream, storage)?, false))
+        }
+        DType::F16 | DType::BF16 => {
+            let f32_storage = crate::memory::cast(stream, storage, dtype, DType::F32)?;
+            Ok((f32_storage, true))
+        }
+        other => Err(BocchiError::BackendError(format!(
+            "unsupported dtype for elementwise op: {other}"
+        ))),
+    }
+}
+
+/// Cast f32 result back to the original dtype if needed.
+fn cast_back(
+    stream: &Arc<CudaStream>,
+    storage: CudaStorage,
+    target_dtype: DType,
+    was_cast: bool,
+) -> Result<CudaStorage> {
+    if was_cast {
+        crate::memory::cast(stream, &storage, DType::F32, target_dtype)
+    } else {
+        Ok(storage)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Unary ops  (input*, output*, n)
 // ---------------------------------------------------------------------------
@@ -44,14 +80,9 @@ macro_rules! impl_unary {
             shape: &Shape,
             dtype: DType,
         ) -> Result<CudaStorage> {
-            if dtype != DType::F32 {
-                return Err(BocchiError::BackendError(format!(
-                    concat!(stringify!($fn_name), ": only f32 supported, got {}"),
-                    dtype
-                )));
-            }
+            let (a_f32, was_cast) = ensure_f32(stream, a, dtype)?;
             let n = shape.num_elements() as u32;
-            let input = a.as_f32();
+            let input = a_f32.as_f32();
             let mut output = stream.alloc_zeros::<f32>(n as usize).map_err(driver_err)?;
 
             let func = module
@@ -70,7 +101,7 @@ macro_rules! impl_unary {
                     .map_err(driver_err)?;
             }
 
-            Ok(CudaStorage::F32(output))
+            cast_back(stream, CudaStorage::F32(output), dtype, was_cast)
         }
     };
 }
@@ -96,15 +127,11 @@ macro_rules! impl_binary {
             shape: &Shape,
             dtype: DType,
         ) -> Result<CudaStorage> {
-            if dtype != DType::F32 {
-                return Err(BocchiError::BackendError(format!(
-                    concat!(stringify!($fn_name), ": only f32 supported, got {}"),
-                    dtype
-                )));
-            }
+            let (a_f32, was_cast) = ensure_f32(stream, a, dtype)?;
+            let (b_f32, _) = ensure_f32(stream, b, dtype)?;
             let n = shape.num_elements() as u32;
-            let a_data = a.as_f32();
-            let b_data = b.as_f32();
+            let a_data = a_f32.as_f32();
+            let b_data = b_f32.as_f32();
             let mut output = stream.alloc_zeros::<f32>(n as usize).map_err(driver_err)?;
 
             let func = module
@@ -124,7 +151,7 @@ macro_rules! impl_binary {
                     .map_err(driver_err)?;
             }
 
-            Ok(CudaStorage::F32(output))
+            cast_back(stream, CudaStorage::F32(output), dtype, was_cast)
         }
     };
 }
@@ -148,15 +175,10 @@ macro_rules! impl_scalar {
             shape: &Shape,
             dtype: DType,
         ) -> Result<CudaStorage> {
-            if dtype != DType::F32 {
-                return Err(BocchiError::BackendError(format!(
-                    concat!(stringify!($fn_name), ": only f32 supported, got {}"),
-                    dtype
-                )));
-            }
+            let (a_f32, was_cast) = ensure_f32(stream, a, dtype)?;
             let n = shape.num_elements() as u32;
             let s = scalar as f32;
-            let input = a.as_f32();
+            let input = a_f32.as_f32();
             let mut output = stream.alloc_zeros::<f32>(n as usize).map_err(driver_err)?;
 
             let func = module
@@ -176,7 +198,7 @@ macro_rules! impl_scalar {
                     .map_err(driver_err)?;
             }
 
-            Ok(CudaStorage::F32(output))
+            cast_back(stream, CudaStorage::F32(output), dtype, was_cast)
         }
     };
 }
@@ -199,9 +221,9 @@ pub fn sum(
     dim: usize,
 ) -> Result<CudaStorage> {
     if dtype != DType::F32 {
-        return Err(BocchiError::BackendError(format!(
-            "sum: only f32 supported, got {dtype}"
-        )));
+        let (a_f32, _) = ensure_f32(stream, a, dtype)?;
+        let result = sum(module, stream, &a_f32, shape, DType::F32, dim)?;
+        return crate::memory::cast(stream, &result, DType::F32, dtype);
     }
     let dims = shape.dims();
     if dim >= dims.len() {
@@ -320,9 +342,9 @@ pub fn transpose(
     dtype: DType,
 ) -> Result<CudaStorage> {
     if dtype != DType::F32 {
-        return Err(BocchiError::BackendError(format!(
-            "transpose: only f32 supported, got {dtype}"
-        )));
+        let (s_f32, _) = ensure_f32(stream, storage, dtype)?;
+        let result = transpose(module, stream, &s_f32, shape, dim0, dim1, DType::F32)?;
+        return crate::memory::cast(stream, &result, DType::F32, dtype);
     }
 
     let dims = shape.dims();
@@ -399,9 +421,13 @@ pub fn cat(
     dtype: DType,
 ) -> Result<CudaStorage> {
     if dtype != DType::F32 {
-        return Err(BocchiError::BackendError(format!(
-            "cat: only f32 supported, got {dtype}"
-        )));
+        // Cast all inputs to f32, cat, then cast back
+        let f32_storages: Vec<CudaStorage> = storages.iter()
+            .map(|s| crate::memory::cast(stream, s, dtype, DType::F32))
+            .collect::<Result<Vec<_>>>()?;
+        let f32_refs: Vec<&CudaStorage> = f32_storages.iter().collect();
+        let result = cat(stream, &f32_refs, shapes, dim, DType::F32)?;
+        return crate::memory::cast(stream, &result, DType::F32, dtype);
     }
     if storages.is_empty() {
         return Err(BocchiError::InvalidShape("cat: empty input list".into()));
@@ -464,9 +490,11 @@ pub fn chunk(
     dtype: DType,
 ) -> Result<Vec<CudaStorage>> {
     if dtype != DType::F32 {
-        return Err(BocchiError::BackendError(format!(
-            "chunk: only f32 supported, got {dtype}"
-        )));
+        let (s_f32, _) = ensure_f32(stream, storage, dtype)?;
+        let results_f32 = chunk(stream, &s_f32, shape, chunks, dim, DType::F32)?;
+        return results_f32.into_iter()
+            .map(|r| crate::memory::cast(stream, &r, DType::F32, dtype))
+            .collect::<Result<Vec<_>>>();
     }
     let dims = shape.dims();
     if dim >= dims.len() {

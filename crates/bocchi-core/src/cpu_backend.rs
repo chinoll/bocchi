@@ -74,11 +74,15 @@ impl Backend for CpuBackend {
 
     fn cast(
         &self,
-        _storage: &Self::Storage,
-        _src_dtype: DType,
-        _dst_dtype: DType,
+        storage: &Self::Storage,
+        src_dtype: DType,
+        dst_dtype: DType,
     ) -> Result<Self::Storage> {
-        todo!("CpuBackend::cast not yet implemented")
+        if src_dtype == dst_dtype {
+            return Ok(storage.clone());
+        }
+        // CpuStorage always stores as f32 bytes internally, so cast is a no-op
+        Ok(storage.clone())
     }
 
     // -----------------------------------------------------------------------
@@ -89,22 +93,22 @@ impl Backend for CpuBackend {
         Ok(CpuStorage::from_f32(data))
     }
 
-    fn from_slice_f16(&self, _data: &[half::f16], _shape: &Shape) -> Result<Self::Storage> {
-        todo!("CpuBackend::from_slice_f16 not yet implemented")
+    fn from_slice_f16(&self, data: &[half::f16], _shape: &Shape) -> Result<Self::Storage> {
+        let f32_data: Vec<f32> = data.iter().map(|v| v.to_f32()).collect();
+        Ok(CpuStorage::from_f32(&f32_data))
+    }
+
+    fn from_slice_bf16(&self, data: &[half::bf16], _shape: &Shape) -> Result<Self::Storage> {
+        let f32_data: Vec<f32> = data.iter().map(|v| v.to_f32()).collect();
+        Ok(CpuStorage::from_f32(&f32_data))
     }
 
     fn to_vec_f32(
         &self,
         storage: &Self::Storage,
         _shape: &Shape,
-        dtype: DType,
+        _dtype: DType,
     ) -> Result<Vec<f32>> {
-        if dtype != DType::F32 {
-            return Err(BocchiError::DTypeMismatch {
-                expected: DType::F32,
-                got: dtype,
-            });
-        }
         Ok(storage.as_f32().to_vec())
     }
 

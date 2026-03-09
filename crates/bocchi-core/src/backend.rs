@@ -46,6 +46,7 @@ pub trait Backend: Clone + Send + Sync + 'static {
     // Data transfer
     fn from_slice_f32(&self, data: &[f32], shape: &Shape) -> Result<Self::Storage>;
     fn from_slice_f16(&self, data: &[half::f16], shape: &Shape) -> Result<Self::Storage>;
+    fn from_slice_bf16(&self, data: &[half::bf16], shape: &Shape) -> Result<Self::Storage>;
     fn to_vec_f32(
         &self,
         storage: &Self::Storage,

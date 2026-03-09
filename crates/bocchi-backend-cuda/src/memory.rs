@@ -105,6 +105,12 @@ pub fn from_host_f16(stream: &Arc<CudaStream>, data: &[half::f16]) -> Result<Cud
     Ok(CudaStorage::F16(s))
 }
 
+/// Upload a `bf16` slice to a new device allocation.
+pub fn from_host_bf16(stream: &Arc<CudaStream>, data: &[half::bf16]) -> Result<CudaStorage> {
+    let s = stream.memcpy_stod(data).map_err(driver_err)?;
+    Ok(CudaStorage::BF16(s))
+}
+
 // ---------------------------------------------------------------------------
 // Device -> Host
 // ---------------------------------------------------------------------------

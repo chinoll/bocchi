@@ -117,6 +117,10 @@ impl Backend for CudaBackend {
         memory::from_host_f16(&self.stream, data)
     }
 
+    fn from_slice_bf16(&self, data: &[half::bf16], _shape: &Shape) -> Result<Self::Storage> {
+        memory::from_host_bf16(&self.stream, data)
+    }
+
     fn to_vec_f32(
         &self,
         storage: &Self::Storage,

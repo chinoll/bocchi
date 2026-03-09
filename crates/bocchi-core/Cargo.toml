@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 half.workspace = true
+rand = "0.9"
 safetensors.workspace = true
 serde.workspace = true
 serde_json.workspace = true

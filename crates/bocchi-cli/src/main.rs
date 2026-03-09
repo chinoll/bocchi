@@ -1,4 +1,9 @@
+use std::path::Path;
+
 use clap::{Parser, Subcommand};
+
+use bocchi_core::CpuBackend;
+use bocchi_models::DiffusionModel;
 
 #[derive(Parser)]
 #[command(name = "bocchi")]
@@ -45,7 +50,8 @@ enum Commands {
         #[arg(long)]
         seed: Option<u64>,
 
-        /// Path to model weights directory
+        /// Model source: HuggingFace repo ID (e.g. "runwayml/stable-diffusion-v1-5")
+        /// or local directory path
         #[arg(short, long)]
         model: String,
 
@@ -68,7 +74,7 @@ enum Commands {
         #[arg(long, default_value_t = 8080)]
         port: u16,
 
-        /// Path to model weights directory
+        /// Model source: HuggingFace repo ID or local directory path
         #[arg(short, long)]
         model: String,
 
@@ -76,10 +82,26 @@ enum Commands {
         #[arg(long, default_value = "cpu")]
         device: String,
     },
+
+    /// Download a model from HuggingFace Hub to local cache
+    Download {
+        /// HuggingFace repo ID (e.g. "runwayml/stable-diffusion-v1-5")
+        repo_id: String,
+    },
+
+    /// Show information about a model
+    Info {
+        /// Model source: HuggingFace repo ID or local directory path
+        model: String,
+    },
+}
+
+/// Determine if a model string is a local path or a HuggingFace repo ID.
+fn is_local_path(model: &str) -> bool {
+    Path::new(model).exists()
 }
 
 fn main() {
-    // Initialize tracing
     tracing_subscriber::fmt::init();
 
     let cli = Cli::parse();
@@ -111,24 +133,47 @@ fn main() {
                 "Starting image generation"
             );
 
-            // TODO: Load model, create pipeline, generate image
-            // This requires a working backend (CUDA) and actual model weights.
-            // For now, print the configuration.
-            eprintln!("Image generation not yet implemented.");
-            eprintln!("Would generate {}x{} image with {} steps", width, height, steps);
-            eprintln!("Prompt: {}", prompt);
-            if let Some(ref neg) = negative_prompt {
-                eprintln!("Negative: {}", neg);
+            if device != "cpu" {
+                eprintln!("Only CPU backend is available in this build.");
+                eprintln!("Use --device cpu (note: CPU backend does not support full inference yet).");
+                std::process::exit(1);
             }
-            eprintln!("Output: {}", output);
-            eprintln!("Model: {}", model);
-            eprintln!("Scheduler: {}", scheduler);
-            eprintln!("Device: {}", device);
-            if let Some(s) = seed {
-                eprintln!("Seed: {}", s);
+
+            let backend = CpuBackend;
+
+            // Load model from HF or local
+            eprintln!("Loading model: {model}");
+            let _diffusion_model = if is_local_path(&model) {
+                DiffusionModel::from_local(Path::new(&model), &backend)
+            } else {
+                DiffusionModel::from_pretrained(&model, &backend)
+            };
+
+            match _diffusion_model {
+                Ok(_model) => {
+                    eprintln!("Model loaded successfully.");
+                    eprintln!("Would generate {width}x{height} image with {steps} steps");
+                    eprintln!("Prompt: {prompt}");
+                    if let Some(ref neg) = negative_prompt {
+                        eprintln!("Negative: {neg}");
+                    }
+                    eprintln!("Output: {output}");
+                    eprintln!("Scheduler: {scheduler}");
+                    eprintln!("CFG Scale: {cfg_scale}");
+                    if let Some(s) = seed {
+                        eprintln!("Seed: {s}");
+                    }
+                    // TODO: Create scheduler, guidance, pipeline, and run generate()
+                    // The CPU backend does not implement all required ops yet.
+                    eprintln!("Full inference is not yet supported on CPU backend.");
+                }
+                Err(e) => {
+                    eprintln!("Failed to load model: {e}");
+                    std::process::exit(1);
+                }
             }
-            eprintln!("CFG Scale: {}", cfg_scale);
         }
+
         Commands::Serve {
             host,
             port,
@@ -143,9 +188,74 @@ fn main() {
                 "Starting HTTP server"
             );
 
-            // TODO: Start axum server
+            // TODO: Load model, start axum server
             eprintln!("HTTP server not yet implemented.");
-            eprintln!("Would serve on {}:{}", host, port);
+            eprintln!("Would serve on {host}:{port} with model {model}");
+        }
+
+        Commands::Download { repo_id } => {
+            eprintln!("Downloading model: {repo_id}");
+            let repo = match bocchi_models::HfModelRepo::new(&repo_id) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("Failed to connect to HuggingFace Hub: {e}");
+                    std::process::exit(1);
+                }
+            };
+
+            // Download key components
+            let components = [
+                "model_index.json",
+                "text_encoder/model.safetensors",
+                "unet/diffusion_pytorch_model.safetensors",
+                "vae/diffusion_pytorch_model.safetensors",
+                "tokenizer/vocab.json",
+                "tokenizer/merges.txt",
+            ];
+
+            for file in &components {
+                match repo.get(file) {
+                    Ok(path) => eprintln!("  OK: {file} -> {}", path.display()),
+                    Err(e) => eprintln!("  SKIP: {file} ({e})"),
+                }
+            }
+            eprintln!("Download complete. Files are cached locally.");
+        }
+
+        Commands::Info { model } => {
+            if is_local_path(&model) {
+                let index_path = Path::new(&model).join("model_index.json");
+                match std::fs::read_to_string(&index_path) {
+                    Ok(data) => {
+                        eprintln!("Model directory: {model}");
+                        eprintln!("model_index.json:");
+                        println!("{data}");
+                    }
+                    Err(e) => {
+                        eprintln!("Failed to read model_index.json: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                let repo = match bocchi_models::HfModelRepo::new(&model) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("Failed to connect to HuggingFace Hub: {e}");
+                        std::process::exit(1);
+                    }
+                };
+
+                match repo.pipeline_type() {
+                    Ok(pt) => {
+                        eprintln!("Repository: {model}");
+                        eprintln!("Pipeline type: {pt:?}");
+                    }
+                    Err(e) => {
+                        eprintln!("Failed to detect pipeline type: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
         }
     }
 }

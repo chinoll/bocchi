@@ -4,10 +4,14 @@
 //! (SD1.5, SDXL, future Flux/DiT variants) so that pipeline code can work
 //! with any supported model through a single interface.
 
-use bocchi_core::Backend;
+use bocchi_core::tensor::Tensor;
+use bocchi_core::{Backend, DType, Result, Shape};
 
 use crate::clip::model::ClipTextModel;
 use crate::clip::sdxl::SdxlDualClip;
+use crate::clip::tokenizer::ClipTokenizer;
+use crate::guidance::GuidanceConfig;
+use crate::schedulers::Scheduler;
 use crate::unet::UNet2DConditionModel;
 use crate::vae::VaeDecoder;
 
@@ -51,4 +55,105 @@ pub struct DiffusionModel<B: Backend> {
     pub denoiser: Denoiser<B>,
     /// The VAE decoder for latent-to-pixel conversion.
     pub vae_decoder: VaeDecoder<B>,
+}
+
+// ---------------------------------------------------------------------------
+// Generation parameters
+// ---------------------------------------------------------------------------
+
+/// All parameters needed for a text-to-image generation call.
+pub struct GenerateParams<'a, B: Backend> {
+    /// Text prompt describing the desired image.
+    pub prompt: &'a str,
+    /// Optional negative prompt for classifier-free guidance.
+    pub negative_prompt: Option<&'a str>,
+    /// Output image width in pixels (must be a multiple of 8).
+    pub width: usize,
+    /// Output image height in pixels (must be a multiple of 8).
+    pub height: usize,
+    /// Number of denoising steps.
+    pub num_inference_steps: usize,
+    /// Optional seed for deterministic noise generation.
+    pub seed: Option<u64>,
+    /// Scheduler for the denoising loop.
+    pub scheduler: &'a mut dyn Scheduler<B>,
+    /// Guidance strategy (CFG, etc.).
+    pub guidance: &'a GuidanceConfig,
+    /// Tokenizer for text encoding.
+    pub tokenizer: &'a ClipTokenizer,
+}
+
+impl<B: Backend> DiffusionModel<B> {
+    /// Generate an image using this model.
+    ///
+    /// This is the main entry point for inference. It handles:
+    /// 1. Text encoding (single CLIP or dual CLIP depending on model)
+    /// 2. Initial noise generation
+    /// 3. Denoising loop with scheduler and guidance
+    /// 4. VAE decoding to pixel space
+    ///
+    /// Returns a tensor of shape `[1, 3, H, W]` in pixel space.
+    pub fn generate(&self, params: GenerateParams<'_, B>, backend: &B) -> Result<Tensor<B>> {
+        // --- Step 1: Tokenise and encode text ---
+        let tokens = params.tokenizer.encode(params.prompt);
+
+        let text_embeddings = match &self.text_encoder {
+            TextEncoder::Clip(clip) => clip.forward(&tokens)?,
+            TextEncoder::DualClip(dual) => {
+                // For SDXL, use CLIP-L embeddings (768-dim) as primary.
+                // Full SDXL would concatenate CLIP-L and CLIP-G.
+                let (emb_l, _emb_g) = dual.forward(&tokens, &tokens)?;
+                emb_l
+            }
+        };
+
+        let uncond_embeddings = if params.guidance.needs_uncond() {
+            let neg = params.negative_prompt.unwrap_or("");
+            let neg_tokens = params.tokenizer.encode(neg);
+            let emb = match &self.text_encoder {
+                TextEncoder::Clip(clip) => clip.forward(&neg_tokens)?,
+                TextEncoder::DualClip(dual) => {
+                    let (emb_l, _) = dual.forward(&neg_tokens, &neg_tokens)?;
+                    emb_l
+                }
+            };
+            Some(emb)
+        } else {
+            None
+        };
+
+        // --- Step 2: Initialise scheduler and latent noise ---
+        params.scheduler.set_timesteps(params.num_inference_steps);
+
+        let latent_height = params.height / 8;
+        let latent_width = params.width / 8;
+        let latent_shape = Shape::new(vec![1, 4, latent_height, latent_width]);
+
+        let mut latent = Tensor::randn(latent_shape, DType::F32, backend, params.seed)?;
+
+        // --- Step 3: Denoising loop ---
+        let timesteps = params.scheduler.timesteps().to_vec();
+        let unet = match &self.denoiser {
+            Denoiser::UNet(u) => u,
+        };
+
+        for &t in &timesteps {
+            let noise_pred = unet.forward(&latent, t, &text_embeddings)?;
+
+            let guided_noise = if let Some(ref uncond_emb) = uncond_embeddings {
+                let uncond_noise = unet.forward(&latent, t, uncond_emb)?;
+                params.guidance.apply(&noise_pred, Some(&uncond_noise), t)?
+            } else {
+                params.guidance.apply(&noise_pred, None, t)?
+            };
+
+            let output = params.scheduler.step(&guided_noise, t, &latent)?;
+            latent = output.prev_sample;
+        }
+
+        // --- Step 4: VAE decode ---
+        let image = self.vae_decoder.forward(&latent)?;
+
+        Ok(image)
+    }
 }
