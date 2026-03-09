@@ -1,7 +1,11 @@
 //! Normalization operations: group norm and layer norm.
 //!
-//! cuDNN does not directly provide group_norm or layer_norm, so these are
-//! implemented using custom PTX kernels (see `kernels.rs`).
+//! These remain as custom PTX kernels despite the cuDNN migration of other
+//! elementwise ops. cuDNN's `cudnnNormalizationForwardInference` requires
+//! pre-computed running mean/variance (batch-norm style), but layer_norm
+//! and group_norm compute per-sample statistics on-the-fly. cuDNN also
+//! lacks a direct group_norm mode. The custom PTX kernels handle arbitrary
+//! norm sizes and fuse the mean/var computation with the affine transform.
 //!
 //! - **layer_norm**: Each row of the last `norm_size` elements is normalized
 //!   independently, then scaled by weight and shifted by bias.

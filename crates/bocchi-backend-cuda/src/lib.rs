@@ -2,23 +2,28 @@
 //!
 //! Uses:
 //! - **cuBLAS** for matrix multiplication (gemm / strided batched gemm)
-//! - **cuDNN** for conv2d (`ConvForward`) and softmax (`SoftmaxForward`)
-//! - **Custom PTX kernels** for element-wise ops and normalization
+//! - **cuDNN** for conv2d (`ConvForward`), softmax (`SoftmaxForward`),
+//!   activation (sigmoid, silu), binary ops (add, sub, mul), sqrt,
+//!   scalar multiply, and negation
+//! - **Custom PTX kernels** for remaining element-wise ops (abs, div, gelu,
+//!   add_scalar, transpose) and normalization
 //!
 //! The backend is thread-safe (`Send + Sync + Clone`) and can be shared
-//! across threads. cuDNN handles are created per-call since `Cudnn` is
-//! `!Send + !Sync` and creation is cheap.
+//! across threads. A cached cuDNN handle is stored in the backend and
+//! reused across operations to avoid the ~100-500us creation cost.
 
 use std::sync::Arc;
 
 use bocchi_core::backend::{AttnConfig, ConcurrentBackend, Conv2dConfig};
 use bocchi_core::{Backend, BocchiError, DType, Result, Shape};
 use cudarc::cublas::CudaBlas;
+use cudarc::cudnn;
 use cudarc::driver::{CudaContext, CudaModule, CudaStream};
 
 pub mod attention;
 pub mod blas;
 pub mod conv;
+pub mod cudnn_ops;
 pub mod elementwise;
 pub mod kernels;
 pub mod memory;
@@ -28,13 +33,74 @@ pub mod storage;
 pub use storage::CudaStorage;
 
 // ---------------------------------------------------------------------------
+// Cached cuDNN handle
+// ---------------------------------------------------------------------------
+
+/// Cached cuDNN handle. cuDNN handle creation is expensive (~100-500us),
+/// and we perform hundreds of elementwise ops per inference step.
+/// We create the handle once and reuse it across all operations.
+///
+/// SAFETY: The raw `cudnnHandle_t` is thread-safe when serialized through
+/// the same CUDA stream, which our single-stream design guarantees.
+/// The `Cudnn` safe wrapper in cudarc is `!Send + !Sync`, so we wrap the
+/// raw handle ourselves.
+pub(crate) struct CachedCudnnHandle {
+    handle: cudnn::sys::cudnnHandle_t,
+}
+
+unsafe impl Send for CachedCudnnHandle {}
+unsafe impl Sync for CachedCudnnHandle {}
+
+impl CachedCudnnHandle {
+    fn new(stream: &Arc<CudaStream>) -> Result<Self> {
+        let mut handle: cudnn::sys::cudnnHandle_t = std::ptr::null_mut();
+        let status = unsafe { cudnn::sys::cudnnCreate(&mut handle) };
+        if status != cudnn::sys::cudnnStatus_t::CUDNN_STATUS_SUCCESS {
+            return Err(BocchiError::BackendError(format!(
+                "cudnnCreate failed: {status:?}"
+            )));
+        }
+        // Set the stream on the handle. `cu_stream()` returns `CUstream`
+        // (driver API), and cuDNN expects `cudaStream_t` (runtime API).
+        // In practice these are the same pointer type.
+        let status = unsafe {
+            cudnn::sys::cudnnSetStream(handle, stream.cu_stream() as cudnn::sys::cudaStream_t)
+        };
+        if status != cudnn::sys::cudnnStatus_t::CUDNN_STATUS_SUCCESS {
+            unsafe {
+                cudnn::sys::cudnnDestroy(handle);
+            }
+            return Err(BocchiError::BackendError(format!(
+                "cudnnSetStream failed: {status:?}"
+            )));
+        }
+        Ok(Self { handle })
+    }
+
+    pub(crate) fn raw(&self) -> cudnn::sys::cudnnHandle_t {
+        self.handle
+    }
+}
+
+impl Drop for CachedCudnnHandle {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                cudnn::sys::cudnnDestroy(self.handle);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // CudaBackend
 // ---------------------------------------------------------------------------
 
 /// Primary CUDA backend handle.
 ///
-/// Holds the CUDA context, a default stream, a cuBLAS handle, and a cached
-/// PTX module for element-wise / norm kernels.
+/// Holds the CUDA context, a default stream, a cuBLAS handle, a cached
+/// cuDNN handle for elementwise ops, and a cached PTX module for ops
+/// without cuDNN equivalents (abs, div, gelu, transpose, normalization).
 ///
 /// Clone is cheap (all fields are `Arc`).
 #[derive(Clone)]
@@ -44,6 +110,8 @@ pub struct CudaBackend {
     blas: Arc<CudaBlas>,
     /// Cached PTX module for element-wise, reduction, transpose, and norm kernels.
     module: Arc<CudaModule>,
+    /// Cached cuDNN handle for activation, binary, scalar, and sqrt ops.
+    cudnn: Arc<CachedCudnnHandle>,
 }
 
 impl CudaBackend {
@@ -55,11 +123,13 @@ impl CudaBackend {
         let blas = CudaBlas::new(stream.clone())
             .map_err(|e| BocchiError::BackendError(format!("cuBLAS: {e}")))?;
         let module = elementwise::load_elementwise_module(&ctx)?;
+        let cudnn = CachedCudnnHandle::new(&stream)?;
         Ok(Self {
             ctx,
             stream,
             blas: Arc::new(blas),
             module,
+            cudnn: Arc::new(cudnn),
         })
     }
 
@@ -71,6 +141,11 @@ impl CudaBackend {
     /// Return a reference to the CUDA context.
     pub fn context(&self) -> &Arc<CudaContext> {
         &self.ctx
+    }
+
+    /// Return a reference to the cached cuDNN handle.
+    pub fn cudnn_handle(&self) -> &CachedCudnnHandle {
+        &self.cudnn
     }
 
     /// Synchronize the default stream (block until all GPU work completes).
@@ -130,33 +205,39 @@ impl Backend for CudaBackend {
         memory::to_host_f32(&self.stream, storage)
     }
 
-    // ----- Unary ops --------------------------------------------------------
+    // ----- Unary ops (cuDNN where supported, PTX fallback otherwise) --------
 
     fn neg(&self, a: &Self::Storage, shape: &Shape, dtype: DType) -> Result<Self::Storage> {
-        elementwise::neg(&self.module, &self.stream, a, shape, dtype)
+        // cuDNN: ScaleTensor with alpha=-1
+        cudnn_ops::neg(&self.cudnn, &self.stream, a, shape, dtype)
     }
 
     fn abs(&self, a: &Self::Storage, shape: &Shape, dtype: DType) -> Result<Self::Storage> {
+        // No cuDNN equivalent -- keep PTX kernel
         elementwise::abs(&self.module, &self.stream, a, shape, dtype)
     }
 
     fn sqrt(&self, a: &Self::Storage, shape: &Shape, dtype: DType) -> Result<Self::Storage> {
-        elementwise::sqrt(&self.module, &self.stream, a, shape, dtype)
+        // cuDNN: OpTensor(SQRT)
+        cudnn_ops::sqrt(&self.cudnn, &self.stream, a, shape, dtype)
     }
 
     fn gelu(&self, a: &Self::Storage, shape: &Shape, dtype: DType) -> Result<Self::Storage> {
+        // No cuDNN equivalent (only graph API) -- keep PTX kernel
         elementwise::gelu(&self.module, &self.stream, a, shape, dtype)
     }
 
     fn silu(&self, a: &Self::Storage, shape: &Shape, dtype: DType) -> Result<Self::Storage> {
-        elementwise::silu(&self.module, &self.stream, a, shape, dtype)
+        // cuDNN: ActivationForward(SWISH)
+        cudnn_ops::silu(&self.cudnn, &self.stream, a, shape, dtype)
     }
 
     fn sigmoid(&self, a: &Self::Storage, shape: &Shape, dtype: DType) -> Result<Self::Storage> {
-        elementwise::sigmoid(&self.module, &self.stream, a, shape, dtype)
+        // cuDNN: ActivationForward(SIGMOID)
+        cudnn_ops::sigmoid(&self.cudnn, &self.stream, a, shape, dtype)
     }
 
-    // ----- Binary ops -------------------------------------------------------
+    // ----- Binary ops (cuDNN OpTensor for add/sub/mul, PTX for div) --------
 
     fn add(
         &self,
@@ -165,7 +246,8 @@ impl Backend for CudaBackend {
         shape: &Shape,
         dtype: DType,
     ) -> Result<Self::Storage> {
-        elementwise::add(&self.module, &self.stream, a, b, shape, dtype)
+        // cuDNN: OpTensor(ADD)
+        cudnn_ops::add(&self.cudnn, &self.stream, a, b, shape, dtype)
     }
 
     fn sub(
@@ -175,7 +257,8 @@ impl Backend for CudaBackend {
         shape: &Shape,
         dtype: DType,
     ) -> Result<Self::Storage> {
-        elementwise::sub(&self.module, &self.stream, a, b, shape, dtype)
+        // cuDNN: OpTensor(ADD) with alpha2=-1
+        cudnn_ops::sub(&self.cudnn, &self.stream, a, b, shape, dtype)
     }
 
     fn mul(
@@ -185,7 +268,8 @@ impl Backend for CudaBackend {
         shape: &Shape,
         dtype: DType,
     ) -> Result<Self::Storage> {
-        elementwise::mul(&self.module, &self.stream, a, b, shape, dtype)
+        // cuDNN: OpTensor(MUL)
+        cudnn_ops::mul(&self.cudnn, &self.stream, a, b, shape, dtype)
     }
 
     fn div(
@@ -195,10 +279,11 @@ impl Backend for CudaBackend {
         shape: &Shape,
         dtype: DType,
     ) -> Result<Self::Storage> {
+        // No cuDNN equivalent -- keep PTX kernel
         elementwise::div(&self.module, &self.stream, a, b, shape, dtype)
     }
 
-    // ----- Scalar ops -------------------------------------------------------
+    // ----- Scalar ops (cuDNN ScaleTensor for mul_scalar, PTX for add_scalar)
 
     fn add_scalar(
         &self,
@@ -207,6 +292,7 @@ impl Backend for CudaBackend {
         shape: &Shape,
         dtype: DType,
     ) -> Result<Self::Storage> {
+        // Awkward with cuDNN (no native add-scalar op) -- keep PTX kernel
         elementwise::add_scalar(&self.module, &self.stream, a, scalar, shape, dtype)
     }
 
@@ -217,10 +303,15 @@ impl Backend for CudaBackend {
         shape: &Shape,
         dtype: DType,
     ) -> Result<Self::Storage> {
-        elementwise::mul_scalar(&self.module, &self.stream, a, scalar, shape, dtype)
+        // cuDNN: ScaleTensor (in-place, we clone first)
+        cudnn_ops::mul_scalar(&self.cudnn, &self.stream, a, scalar, shape, dtype)
     }
 
-    // ----- Reduce ops -------------------------------------------------------
+    // ----- Reduce ops (keep PTX/host-fallback) -----------------------------
+    //
+    // cuDNN ReduceTensor requires careful ND descriptor setup for arbitrary
+    // rank tensors and dimension-specific reduction. The complexity is not
+    // worth the benefit for our use case, so we keep the existing approach.
 
     fn sum(
         &self,
