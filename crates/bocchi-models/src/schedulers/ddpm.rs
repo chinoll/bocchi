@@ -2,6 +2,7 @@ use bocchi_core::{Backend, Result};
 use bocchi_core::tensor::Tensor;
 
 use super::{PredictionType, Scheduler, SchedulerConfig, SchedulerOutput};
+use super::{compute_betas, compute_alphas_cumprod};
 
 pub struct DDPMScheduler {
     config: SchedulerConfig,
@@ -15,12 +16,7 @@ impl DDPMScheduler {
     pub fn new(config: SchedulerConfig) -> Self {
         let betas = compute_betas(&config);
         let alphas: Vec<f64> = betas.iter().map(|b| 1.0 - b).collect();
-        let mut alphas_cumprod = Vec::with_capacity(alphas.len());
-        let mut prod = 1.0;
-        for &a in &alphas {
-            prod *= a;
-            alphas_cumprod.push(prod);
-        }
+        let alphas_cumprod = compute_alphas_cumprod(&betas);
 
         Self {
             config,
@@ -119,27 +115,3 @@ impl<B: Backend> Scheduler<B> for DDPMScheduler {
     }
 }
 
-fn compute_betas(config: &SchedulerConfig) -> Vec<f64> {
-    match config.beta_schedule.as_str() {
-        "linear" => {
-            let step = (config.beta_end - config.beta_start)
-                / (config.num_train_timesteps as f64 - 1.0);
-            (0..config.num_train_timesteps)
-                .map(|i| config.beta_start + i as f64 * step)
-                .collect()
-        }
-        "scaled_linear" => {
-            let start = config.beta_start.sqrt();
-            let end = config.beta_end.sqrt();
-            let step =
-                (end - start) / (config.num_train_timesteps as f64 - 1.0);
-            (0..config.num_train_timesteps)
-                .map(|i| {
-                    let v = start + i as f64 * step;
-                    v * v
-                })
-                .collect()
-        }
-        _ => panic!("Unknown beta schedule: {}", config.beta_schedule),
-    }
-}

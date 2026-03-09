@@ -1,6 +1,14 @@
+pub mod ddim;
 pub mod ddpm;
+pub mod dpm_solver;
+pub mod euler;
+pub mod flow_match;
 
+pub use ddim::DDIMScheduler;
 pub use ddpm::DDPMScheduler;
+pub use dpm_solver::DPMSolverPPScheduler;
+pub use euler::EulerDiscreteScheduler;
+pub use flow_match::FlowMatchEulerScheduler;
 
 use bocchi_core::{Backend, Result};
 use bocchi_core::tensor::Tensor;
@@ -62,4 +70,45 @@ pub trait Scheduler<B: Backend>: Send + Sync {
         timestep: f64,
     ) -> Result<Tensor<B>>;
     fn prediction_type(&self) -> PredictionType;
+}
+
+// ---------------------------------------------------------------------------
+// Shared utility functions for scheduler implementations
+// ---------------------------------------------------------------------------
+
+/// Compute beta schedule values from a scheduler configuration.
+pub(crate) fn compute_betas(config: &SchedulerConfig) -> Vec<f64> {
+    match config.beta_schedule.as_str() {
+        "linear" => {
+            let step = (config.beta_end - config.beta_start)
+                / (config.num_train_timesteps as f64 - 1.0);
+            (0..config.num_train_timesteps)
+                .map(|i| config.beta_start + i as f64 * step)
+                .collect()
+        }
+        "scaled_linear" => {
+            let start = config.beta_start.sqrt();
+            let end = config.beta_end.sqrt();
+            let step =
+                (end - start) / (config.num_train_timesteps as f64 - 1.0);
+            (0..config.num_train_timesteps)
+                .map(|i| {
+                    let v = start + i as f64 * step;
+                    v * v
+                })
+                .collect()
+        }
+        _ => panic!("Unknown beta schedule: {}", config.beta_schedule),
+    }
+}
+
+/// Compute the cumulative product of alphas (1 - beta) from a beta schedule.
+pub(crate) fn compute_alphas_cumprod(betas: &[f64]) -> Vec<f64> {
+    let mut alphas_cumprod = Vec::with_capacity(betas.len());
+    let mut prod = 1.0;
+    for &b in betas {
+        prod *= 1.0 - b;
+        alphas_cumprod.push(prod);
+    }
+    alphas_cumprod
 }
