@@ -1,3 +1,4 @@
+pub mod adapter;
 pub mod backend;
 pub mod cpu_backend;
 pub mod distributed;
@@ -5,6 +6,7 @@ pub mod dtype;
 pub mod error;
 pub mod nn;
 pub mod plugins;
+pub mod rl;
 pub mod shape;
 pub mod tensor;
 pub mod weights;
