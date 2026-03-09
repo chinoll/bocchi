@@ -1,10 +1,10 @@
 use crate::tensor::Tensor;
-use crate::{Backend, Result};
+use crate::Backend;
 
 /// Decision returned by [`CacheStrategy::should_compute`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum CacheDecision {
-    /// No cached results available — compute from scratch.
+    /// No cached results available -- compute from scratch.
     Compute,
     /// All layers can be served from cache.
     ReuseAll,
@@ -24,13 +24,13 @@ pub trait CacheStrategy<B: Backend>: Send + Sync {
     fn name(&self) -> &str;
 
     /// Determine whether cached results can be reused for the current step.
-    fn should_compute(&self, step: usize) -> CacheDecision;
+    fn should_compute(&mut self, timestep: usize, total_steps: usize) -> CacheDecision;
 
-    /// Store a tensor into the cache at the given layer index.
-    fn store(&mut self, layer: usize, key: &str, tensor: &Tensor<B>) -> Result<()>;
+    /// Store a tensor into the cache under the given key.
+    fn store(&mut self, key: &str, tensor: Tensor<B>);
 
     /// Load a previously stored tensor from the cache.
-    fn load(&self, layer: usize, key: &str) -> Result<Option<Tensor<B>>>;
+    fn load(&self, key: &str) -> Option<&Tensor<B>>;
 
     /// Clear all cached data.
     fn reset(&mut self);
@@ -46,17 +46,19 @@ impl<B: Backend> CacheStrategy<B> for NoCache {
         "none"
     }
 
-    fn should_compute(&self, _step: usize) -> CacheDecision {
+    fn should_compute(&mut self, _timestep: usize, _total_steps: usize) -> CacheDecision {
         CacheDecision::Compute
     }
 
-    fn store(&mut self, _layer: usize, _key: &str, _tensor: &Tensor<B>) -> Result<()> {
-        Ok(())
+    fn store(&mut self, _key: &str, _tensor: Tensor<B>) {
+        // no-op
     }
 
-    fn load(&self, _layer: usize, _key: &str) -> Result<Option<Tensor<B>>> {
-        Ok(None)
+    fn load(&self, _key: &str) -> Option<&Tensor<B>> {
+        None
     }
 
-    fn reset(&mut self) {}
+    fn reset(&mut self) {
+        // no-op
+    }
 }

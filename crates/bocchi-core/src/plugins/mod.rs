@@ -3,10 +3,10 @@ pub mod cache;
 pub mod graph;
 pub mod quantization;
 
-pub use attention::{AttentionImpl, AttentionRegistry};
-pub use cache::{CacheDecision, CacheStrategy};
-pub use graph::{ComputeGraph, OptimizationPass, PassRegistry};
-pub use quantization::{QuantScheme, QuantizedTensor, Quantizer};
+pub use attention::AttentionImpl;
+pub use cache::{CacheDecision, CacheStrategy, NoCache};
+pub use graph::OptimizationPass;
+pub use quantization::{QuantScheme, Quantizer};
 
 use crate::Backend;
 
@@ -16,19 +16,19 @@ use crate::Backend;
 /// populated with custom attention kernels, caching strategies,
 /// graph-optimization passes, and quantisation engines.
 pub struct PluginRegistry<B: Backend> {
-    pub attention: AttentionRegistry<B>,
+    pub attention: Vec<Box<dyn AttentionImpl<B>>>,
     pub cache: Box<dyn CacheStrategy<B>>,
-    pub graph_passes: PassRegistry<B>,
+    pub graph_passes: Vec<Box<dyn OptimizationPass>>,
     pub quantizer: Option<Box<dyn Quantizer<B>>>,
 }
 
 impl<B: Backend> PluginRegistry<B> {
     /// Create a registry with no plugins enabled (sensible no-op defaults).
-    pub fn none() -> Self {
+    pub fn new() -> Self {
         Self {
-            attention: AttentionRegistry::new(),
-            cache: Box::new(cache::NoCache),
-            graph_passes: PassRegistry::new(),
+            attention: Vec::new(),
+            cache: Box::new(NoCache),
+            graph_passes: Vec::new(),
             quantizer: None,
         }
     }
