@@ -1,9 +1,13 @@
 pub mod backend;
+pub mod cpu_backend;
 pub mod dtype;
 pub mod error;
 pub mod shape;
+pub mod tensor;
 
 pub use backend::{AttnConfig, Backend, ConcurrentBackend, Conv2dConfig, TensorId};
+pub use cpu_backend::CpuBackend;
 pub use dtype::DType;
 pub use error::{BocchiError, Result};
 pub use shape::Shape;
+pub use tensor::Tensor;
