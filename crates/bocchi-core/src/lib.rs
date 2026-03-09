@@ -4,6 +4,7 @@ pub mod cpu_backend;
 pub mod distributed;
 pub mod dtype;
 pub mod error;
+pub mod graph;
 pub mod nn;
 pub mod plugins;
 pub mod rl;
