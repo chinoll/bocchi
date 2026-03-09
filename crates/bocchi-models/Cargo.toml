@@ -10,3 +10,4 @@ serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 image = "0.25"
+regex = "1"
