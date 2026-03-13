@@ -2,8 +2,18 @@ use std::path::Path;
 
 use clap::{Parser, Subcommand};
 
+use bocchi_core::Backend;
 use bocchi_core::CpuBackend;
+use bocchi_models::guidance::GuidanceConfig;
+use bocchi_models::model::GenerateParams;
+use bocchi_models::schedulers::{
+    DDIMScheduler, DDPMScheduler, DPMSolverPPScheduler, EulerDiscreteScheduler,
+    FlowMatchEulerScheduler, Scheduler, SchedulerConfig,
+};
 use bocchi_models::DiffusionModel;
+
+#[cfg(feature = "cuda")]
+use bocchi_backend_cuda::CudaBackend;
 
 #[derive(Parser)]
 #[command(name = "bocchi")]
@@ -55,7 +65,7 @@ enum Commands {
         #[arg(short, long)]
         model: String,
 
-        /// Scheduler type
+        /// Scheduler type (euler, ddim, ddpm, dpm, flow_match)
         #[arg(long, default_value = "euler")]
         scheduler: String,
 
@@ -101,6 +111,121 @@ fn is_local_path(model: &str) -> bool {
     Path::new(model).exists()
 }
 
+/// Parse a device string like "cuda:0" into a device ID.
+fn parse_cuda_device(device: &str) -> Result<usize, String> {
+    if let Some(id_str) = device.strip_prefix("cuda:") {
+        id_str
+            .parse::<usize>()
+            .map_err(|_| format!("Invalid CUDA device ID: '{id_str}'. Expected format: cuda:N"))
+    } else {
+        Err(format!(
+            "Invalid device format: '{device}'. Expected 'cpu' or 'cuda:N'"
+        ))
+    }
+}
+
+/// Create a scheduler from its name string.
+fn create_scheduler<B: Backend>(name: &str) -> Result<Box<dyn Scheduler<B>>, String> {
+    let config = SchedulerConfig::default();
+    match name {
+        "euler" => Ok(Box::new(EulerDiscreteScheduler::new(config))),
+        "ddim" => Ok(Box::new(DDIMScheduler::new(config))),
+        "ddpm" => Ok(Box::new(DDPMScheduler::new(config))),
+        "dpm" => Ok(Box::new(DPMSolverPPScheduler::new(config))),
+        "flow_match" => Ok(Box::new(FlowMatchEulerScheduler::new(config))),
+        _ => Err(format!(
+            "Unknown scheduler: '{name}'. Valid options: euler, ddim, ddpm, dpm, flow_match"
+        )),
+    }
+}
+
+/// Run the full text-to-image generation pipeline.
+///
+/// This is generic over the backend so the same logic works for CPU and CUDA.
+fn run_generate<B: Backend>(
+    backend: B,
+    model_source: &str,
+    prompt: &str,
+    negative_prompt: Option<&str>,
+    output: &str,
+    width: usize,
+    height: usize,
+    steps: usize,
+    cfg_scale: f32,
+    seed: Option<u64>,
+    scheduler_name: &str,
+) {
+    // Load model
+    eprintln!("Loading model: {model_source}");
+    let diffusion_model = if is_local_path(model_source) {
+        DiffusionModel::from_local(Path::new(model_source), &backend)
+    } else {
+        DiffusionModel::from_pretrained(model_source, &backend)
+    };
+
+    let model = match diffusion_model {
+        Ok(m) => {
+            eprintln!("Model loaded successfully.");
+            m
+        }
+        Err(e) => {
+            eprintln!("Failed to load model: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    // Create scheduler
+    let mut scheduler: Box<dyn Scheduler<B>> = match create_scheduler(scheduler_name) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+
+    // Configure guidance
+    let guidance = GuidanceConfig::ClassifierFree { scale: cfg_scale };
+
+    // Run inference
+    eprintln!(
+        "Generating {width}x{height} image with {steps} steps (scheduler={scheduler_name}, cfg={cfg_scale})"
+    );
+    if let Some(neg) = negative_prompt {
+        eprintln!("Negative prompt: {neg}");
+    }
+    if let Some(s) = seed {
+        eprintln!("Seed: {s}");
+    }
+
+    let params = GenerateParams {
+        prompt,
+        negative_prompt,
+        width,
+        height,
+        num_inference_steps: steps,
+        seed,
+        scheduler: scheduler.as_mut(),
+        guidance: &guidance,
+    };
+
+    let image_tensor = match model.generate(params, &backend) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("Generation failed: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    // Save image
+    eprintln!("Saving image to: {output}");
+    if let Err(e) = bocchi_models::save_tensor_as_image(&image_tensor, output) {
+        eprintln!("Failed to save image: {e}");
+        std::process::exit(1);
+    }
+
+    eprintln!("Done.");
+}
+
 fn main() {
     tracing_subscriber::fmt::init();
 
@@ -120,57 +245,62 @@ fn main() {
             scheduler,
             device,
         } => {
-            tracing::info!(
-                prompt = %prompt,
-                output = %output,
-                width = width,
-                height = height,
-                steps = steps,
-                cfg_scale = cfg_scale,
-                model = %model,
-                scheduler = %scheduler,
-                device = %device,
-                "Starting image generation"
-            );
-
-            if device != "cpu" {
-                eprintln!("Only CPU backend is available in this build.");
-                eprintln!("Use --device cpu (note: CPU backend does not support full inference yet).");
-                std::process::exit(1);
-            }
-
-            let backend = CpuBackend;
-
-            // Load model from HF or local
-            eprintln!("Loading model: {model}");
-            let _diffusion_model = if is_local_path(&model) {
-                DiffusionModel::from_local(Path::new(&model), &backend)
-            } else {
-                DiffusionModel::from_pretrained(&model, &backend)
-            };
-
-            match _diffusion_model {
-                Ok(_model) => {
-                    eprintln!("Model loaded successfully.");
-                    eprintln!("Would generate {width}x{height} image with {steps} steps");
-                    eprintln!("Prompt: {prompt}");
-                    if let Some(ref neg) = negative_prompt {
-                        eprintln!("Negative: {neg}");
-                    }
-                    eprintln!("Output: {output}");
-                    eprintln!("Scheduler: {scheduler}");
-                    eprintln!("CFG Scale: {cfg_scale}");
-                    if let Some(s) = seed {
-                        eprintln!("Seed: {s}");
-                    }
-                    // TODO: Create scheduler, guidance, pipeline, and run generate()
-                    // The CPU backend does not implement all required ops yet.
-                    eprintln!("Full inference is not yet supported on CPU backend.");
+            if device == "cpu" {
+                let backend = CpuBackend;
+                run_generate(
+                    backend,
+                    &model,
+                    &prompt,
+                    negative_prompt.as_deref(),
+                    &output,
+                    width,
+                    height,
+                    steps,
+                    cfg_scale,
+                    seed,
+                    &scheduler,
+                );
+            } else if device.starts_with("cuda:") {
+                #[cfg(feature = "cuda")]
+                {
+                    let device_id = match parse_cuda_device(&device) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            std::process::exit(1);
+                        }
+                    };
+                    let backend = match CudaBackend::new(device_id) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            eprintln!("Failed to initialize CUDA device {device_id}: {e}");
+                            std::process::exit(1);
+                        }
+                    };
+                    eprintln!("Using CUDA device: {}", backend.device_name());
+                    run_generate(
+                        backend,
+                        &model,
+                        &prompt,
+                        negative_prompt.as_deref(),
+                        &output,
+                        width,
+                        height,
+                        steps,
+                        cfg_scale,
+                        seed,
+                        &scheduler,
+                    );
                 }
-                Err(e) => {
-                    eprintln!("Failed to load model: {e}");
+                #[cfg(not(feature = "cuda"))]
+                {
+                    eprintln!("CUDA support is not compiled in.");
+                    eprintln!("Rebuild with: cargo build -p bocchi-cli --features cuda");
                     std::process::exit(1);
                 }
+            } else {
+                eprintln!("Invalid device: '{device}'. Use 'cpu' or 'cuda:N'.");
+                std::process::exit(1);
             }
         }
 
@@ -187,8 +317,6 @@ fn main() {
                 device = %device,
                 "Starting HTTP server"
             );
-
-            // TODO: Load model, start axum server
             eprintln!("HTTP server not yet implemented.");
             eprintln!("Would serve on {host}:{port} with model {model}");
         }
@@ -203,7 +331,6 @@ fn main() {
                 }
             };
 
-            // Download key components
             let components = [
                 "model_index.json",
                 "text_encoder/model.safetensors",
