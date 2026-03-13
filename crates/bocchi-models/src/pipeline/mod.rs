@@ -8,6 +8,7 @@
 //! - [`Img2ImgPipeline`] -- transform an existing image guided by a text prompt.
 //! - [`InpaintPipeline`] -- selectively repaint masked regions of an image.
 
+pub mod image_utils;
 pub mod img2img;
 pub mod txt2img;
 
