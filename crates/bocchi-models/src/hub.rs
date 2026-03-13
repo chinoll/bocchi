@@ -241,10 +241,17 @@ fn load_sd15<B: Backend>(repo: &HfModelRepo, backend: &B) -> Result<DiffusionMod
     let vae_config = VaeConfig::sd15();
     let vae_decoder = VaeDecoder::from_safetensors(&vae_path, backend, vae_config)?;
 
+    // Tokenizer
+    info!("Loading CLIP tokenizer...");
+    let (vocab_path, merges_path) = repo.get_tokenizer_files("tokenizer")?;
+    let tokenizer = ClipTokenizer::from_files(vocab_path, merges_path)
+        .map_err(|e| BocchiError::WeightError(format!("Failed to load tokenizer: {e}")))?;
+
     Ok(DiffusionModel {
         text_encoder: TextEncoder::Clip(clip_model),
         denoiser: Denoiser::UNet(unet_model),
         vae_decoder,
+        tokenizer,
     })
 }
 
@@ -269,10 +276,16 @@ fn load_sd15_local<B: Backend>(dir: &Path, backend: &B) -> Result<DiffusionModel
     let vae_config = VaeConfig::sd15();
     let vae_decoder = VaeDecoder::from_safetensors(&vae_path, backend, vae_config)?;
 
+    // Tokenizer
+    info!("Loading CLIP tokenizer...");
+    let tokenizer = ClipTokenizer::from_pretrained(dir.join("tokenizer"))
+        .map_err(|e| BocchiError::WeightError(format!("Failed to load tokenizer: {e}")))?;
+
     Ok(DiffusionModel {
         text_encoder: TextEncoder::Clip(clip_model),
         denoiser: Denoiser::UNet(unet_model),
         vae_decoder,
+        tokenizer,
     })
 }
 
@@ -321,10 +334,17 @@ fn load_sdxl<B: Backend>(repo: &HfModelRepo, backend: &B) -> Result<DiffusionMod
     let vae_config = VaeConfig::sd15(); // SDXL uses same VAE architecture
     let vae_decoder = VaeDecoder::from_safetensors(&vae_path, backend, vae_config)?;
 
+    // Tokenizer (shared between CLIP-L and CLIP-G — same BPE vocabulary)
+    info!("Loading CLIP tokenizer...");
+    let (vocab_path, merges_path) = repo.get_tokenizer_files("tokenizer")?;
+    let tokenizer = ClipTokenizer::from_files(vocab_path, merges_path)
+        .map_err(|e| BocchiError::WeightError(format!("Failed to load tokenizer: {e}")))?;
+
     Ok(DiffusionModel {
         text_encoder: TextEncoder::DualClip(dual_clip),
         denoiser: Denoiser::UNet(unet_model),
         vae_decoder,
+        tokenizer,
     })
 }
 
@@ -369,10 +389,16 @@ fn load_sdxl_local<B: Backend>(dir: &Path, backend: &B) -> Result<DiffusionModel
     let vae_config = VaeConfig::sd15();
     let vae_decoder = VaeDecoder::from_safetensors(&vae_path, backend, vae_config)?;
 
+    // Tokenizer
+    info!("Loading CLIP tokenizer...");
+    let tokenizer = ClipTokenizer::from_pretrained(dir.join("tokenizer"))
+        .map_err(|e| BocchiError::WeightError(format!("Failed to load tokenizer: {e}")))?;
+
     Ok(DiffusionModel {
         text_encoder: TextEncoder::DualClip(dual_clip),
         denoiser: Denoiser::UNet(unet_model),
         vae_decoder,
+        tokenizer,
     })
 }
 

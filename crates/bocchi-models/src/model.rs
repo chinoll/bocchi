@@ -14,6 +14,7 @@ use crate::guidance::GuidanceConfig;
 use crate::schedulers::Scheduler;
 use crate::unet::UNet2DConditionModel;
 use crate::vae::VaeDecoder;
+use tracing::info;
 
 // ---------------------------------------------------------------------------
 // Text encoder
@@ -55,6 +56,8 @@ pub struct DiffusionModel<B: Backend> {
     pub denoiser: Denoiser<B>,
     /// The VAE decoder for latent-to-pixel conversion.
     pub vae_decoder: VaeDecoder<B>,
+    /// The CLIP tokenizer for text encoding.
+    pub tokenizer: ClipTokenizer,
 }
 
 // ---------------------------------------------------------------------------
@@ -79,8 +82,6 @@ pub struct GenerateParams<'a, B: Backend> {
     pub scheduler: &'a mut dyn Scheduler<B>,
     /// Guidance strategy (CFG, etc.).
     pub guidance: &'a GuidanceConfig,
-    /// Tokenizer for text encoding.
-    pub tokenizer: &'a ClipTokenizer,
 }
 
 impl<B: Backend> DiffusionModel<B> {
@@ -95,7 +96,7 @@ impl<B: Backend> DiffusionModel<B> {
     /// Returns a tensor of shape `[1, 3, H, W]` in pixel space.
     pub fn generate(&self, params: GenerateParams<'_, B>, backend: &B) -> Result<Tensor<B>> {
         // --- Step 1: Tokenise and encode text ---
-        let tokens = params.tokenizer.encode(params.prompt);
+        let tokens = self.tokenizer.encode(params.prompt);
 
         let text_embeddings = match &self.text_encoder {
             TextEncoder::Clip(clip) => clip.forward(&tokens)?,
@@ -109,7 +110,7 @@ impl<B: Backend> DiffusionModel<B> {
 
         let uncond_embeddings = if params.guidance.needs_uncond() {
             let neg = params.negative_prompt.unwrap_or("");
-            let neg_tokens = params.tokenizer.encode(neg);
+            let neg_tokens = self.tokenizer.encode(neg);
             let emb = match &self.text_encoder {
                 TextEncoder::Clip(clip) => clip.forward(&neg_tokens)?,
                 TextEncoder::DualClip(dual) => {
@@ -137,7 +138,9 @@ impl<B: Backend> DiffusionModel<B> {
             Denoiser::UNet(u) => u,
         };
 
-        for &t in &timesteps {
+        let total_steps = timesteps.len();
+        for (step_idx, &t) in timesteps.iter().enumerate() {
+            info!("Step {}/{} (t={:.1})", step_idx + 1, total_steps, t);
             let noise_pred = unet.forward(&latent, t, &text_embeddings)?;
 
             let guided_noise = if let Some(ref uncond_emb) = uncond_embeddings {
