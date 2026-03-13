@@ -12,3 +12,10 @@ serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber = "0.3"
+
+[dependencies.bocchi-backend-cuda]
+workspace = true
+optional = true
+
+[features]
+cuda = ["bocchi-backend-cuda"]
