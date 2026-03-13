@@ -14,6 +14,24 @@ fn next_id() -> u64 {
     NEXT_TENSOR_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Diagnostic statistics for a tensor.
+#[derive(Debug, Clone)]
+pub struct TensorStats {
+    pub shape: Vec<usize>,
+    pub mean: f32,
+    pub std: f32,
+    pub min: f32,
+    pub max: f32,
+    pub first_values: Vec<f32>,
+}
+
+impl std::fmt::Display for TensorStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "shape={:?} mean={:.6} std={:.6} min={:.6} max={:.6} first5={:?}",
+            self.shape, self.mean, self.std, self.min, self.max, self.first_values)
+    }
+}
+
 /// An n-dimensional tensor backed by a generic `Backend`.
 pub struct Tensor<B: Backend> {
     id: u64,
@@ -256,6 +274,175 @@ impl<B: Backend> Tensor<B> {
         Ok(self.wrap(storage, self.shape.clone(), self.dtype))
     }
 
+    /// Softmax along the last dimension.
+    ///
+    /// For an N-D tensor with shape `[..., K]`, softmax is applied independently
+    /// to each row of length K.
+    pub fn softmax(&self, dim: isize) -> Result<Self> {
+        let ndim = self.shape.dims().len() as isize;
+        let axis = if dim < 0 { (ndim + dim) as usize } else { dim as usize };
+        if axis >= self.shape.dims().len() {
+            return Err(BocchiError::InvalidShape(format!(
+                "softmax: dim {} out of range for {}-D tensor",
+                dim,
+                self.shape.dims().len()
+            )));
+        }
+
+        let dims = self.shape.dims();
+        let axis_size = dims[axis];
+        let outer: usize = dims[..axis].iter().product();
+        let inner: usize = dims[axis + 1..].iter().product();
+        let total = self.shape.num_elements();
+
+        let data = self.to_vec_f32()?;
+        let mut out = vec![0.0f32; total];
+
+        for o in 0..outer {
+            for i in 0..inner {
+                // Find max for numerical stability
+                let mut max_val = f32::NEG_INFINITY;
+                for k in 0..axis_size {
+                    let idx = (o * axis_size + k) * inner + i;
+                    if data[idx] > max_val {
+                        max_val = data[idx];
+                    }
+                }
+                // Compute exp and sum
+                let mut sum = 0.0f32;
+                for k in 0..axis_size {
+                    let idx = (o * axis_size + k) * inner + i;
+                    let e = (data[idx] - max_val).exp();
+                    out[idx] = e;
+                    sum += e;
+                }
+                // Normalize
+                for k in 0..axis_size {
+                    let idx = (o * axis_size + k) * inner + i;
+                    out[idx] /= sum;
+                }
+            }
+        }
+
+        Tensor::from_vec(out, self.shape.clone(), &self.backend)
+    }
+
+    // -----------------------------------------------------------------------
+    // Diagnostic utilities
+    // -----------------------------------------------------------------------
+
+    /// Compute basic statistics (mean, std, min, max) and first N values.
+    ///
+    /// This downloads tensor data to CPU for analysis. Use for debugging only.
+    pub fn stats(&self) -> Result<TensorStats> {
+        let data = self.to_vec_f32()?;
+        let n = data.len();
+        if n == 0 {
+            return Ok(TensorStats {
+                shape: self.shape.dims().to_vec(),
+                mean: 0.0,
+                std: 0.0,
+                min: 0.0,
+                max: 0.0,
+                first_values: vec![],
+            });
+        }
+        let sum: f64 = data.iter().map(|&x| x as f64).sum();
+        let mean = sum / n as f64;
+        let var: f64 = data.iter().map(|&x| {
+            let d = x as f64 - mean;
+            d * d
+        }).sum::<f64>() / n as f64;
+        let std = var.sqrt();
+        let min = data.iter().cloned().fold(f32::INFINITY, f32::min);
+        let max = data.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let first_values: Vec<f32> = data.iter().take(5).cloned().collect();
+        Ok(TensorStats {
+            shape: self.shape.dims().to_vec(),
+            mean: mean as f32,
+            std: std as f32,
+            min,
+            max,
+            first_values,
+        })
+    }
+
+    /// Print a one-line diagnostic summary of this tensor.
+    pub fn debug_print(&self, label: &str) -> Result<()> {
+        let s = self.stats()?;
+        eprintln!("[DEBUG] {label}: shape={:?}, mean={:.6}, std={:.6}, min={:.6}, max={:.6}, first5={:?}",
+            s.shape, s.mean, s.std, s.min, s.max, s.first_values);
+        Ok(())
+    }
+
+    /// Compare this tensor with another, printing diff statistics.
+    ///
+    /// Returns (max_abs_diff, mean_abs_diff, relative_error).
+    pub fn compare_with(&self, other: &Self, label: &str) -> Result<(f32, f32, f32)> {
+        let a = self.to_vec_f32()?;
+        let b = other.to_vec_f32()?;
+        if a.len() != b.len() {
+            eprintln!("[COMPARE] {label}: SIZE MISMATCH! self={} vs other={}", a.len(), b.len());
+            return Err(BocchiError::InvalidShape(format!(
+                "compare_with: element count mismatch {} vs {}", a.len(), b.len()
+            )));
+        }
+        let mut max_diff: f32 = 0.0;
+        let mut sum_diff: f64 = 0.0;
+        let mut sum_rel: f64 = 0.0;
+        let mut max_idx = 0usize;
+        for i in 0..a.len() {
+            let diff = (a[i] - b[i]).abs();
+            sum_diff += diff as f64;
+            sum_rel += (diff / (a[i].abs() + 1e-8)) as f64;
+            if diff > max_diff {
+                max_diff = diff;
+                max_idx = i;
+            }
+        }
+        let mean_diff = (sum_diff / a.len() as f64) as f32;
+        let mean_rel = (sum_rel / a.len() as f64) as f32;
+        let status = if max_diff < 0.01 {
+            "MATCH"
+        } else if max_diff < 0.1 {
+            "CLOSE"
+        } else {
+            "DIVERGED"
+        };
+        eprintln!("[COMPARE] {label}: {status} | max_diff={:.6} (at idx {}, self={:.6} vs ref={:.6}) | mean_diff={:.6} | rel_err={:.6}",
+            max_diff, max_idx, a[max_idx], b[max_idx], mean_diff, mean_rel);
+        Ok((max_diff, mean_diff, mean_rel))
+    }
+
+    /// Load tensor from a raw f32 binary file (little-endian).
+    pub fn from_raw_f32_file(path: &str, shape: Shape, backend: &B) -> Result<Self> {
+        let bytes = std::fs::read(path).map_err(|e| {
+            BocchiError::WeightError(format!("Failed to read {}: {}", path, e))
+        })?;
+        let expected_bytes = shape.num_elements() * 4;
+        if bytes.len() != expected_bytes {
+            return Err(BocchiError::InvalidShape(format!(
+                "File {} has {} bytes, expected {} for shape {:?}",
+                path, bytes.len(), expected_bytes, shape.dims()
+            )));
+        }
+        let data: Vec<f32> = bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        Self::from_vec(data, shape, backend)
+    }
+
+    /// Save tensor to a raw f32 binary file (little-endian).
+    pub fn save_raw_f32_file(&self, path: &str) -> Result<()> {
+        let data = self.to_vec_f32()?;
+        let bytes: Vec<u8> = data.iter().flat_map(|f| f.to_le_bytes()).collect();
+        std::fs::write(path, &bytes).map_err(|e| {
+            BocchiError::WeightError(format!("Failed to write {}: {}", path, e))
+        })?;
+        Ok(())
+    }
+
     // -----------------------------------------------------------------------
     // Matrix ops
     // -----------------------------------------------------------------------
@@ -282,7 +469,11 @@ impl<B: Backend> Tensor<B> {
             self.dtype,
         )?;
 
-        let out_shape = Shape::new(vec![m, n]);
+        // Preserve batch dimensions from input A
+        let mut out_dims = a_dims[..a_dims.len() - 2].to_vec();
+        out_dims.push(m);
+        out_dims.push(n);
+        let out_shape = Shape::new(out_dims);
         Ok(self.wrap(storage, out_shape, self.dtype))
     }
 
@@ -346,21 +537,19 @@ impl<B: Backend> Tensor<B> {
             });
         }
 
-        // For now, handle the common [M, N] + [N] case by repeating the
-        // smaller tensor M times.
+        // Handle [..., N] + [N] by broadcasting the 1-D bias across all
+        // leading dimensions.
         let self_dims = self.shape.dims();
         let other_dims = other.shape.dims();
 
-        if self_dims.len() == 2 && other_dims.len() == 1 && self_dims[1] == other_dims[0] {
-            let m = self_dims[0];
-            let n = self_dims[1];
+        if other_dims.len() == 1 && *self_dims.last().unwrap() == other_dims[0] {
+            let n = other_dims[0];
+            let total = self.shape.num_elements();
             let a_data = self.to_vec_f32()?;
             let b_data = other.to_vec_f32()?;
-            let mut out = vec![0.0f32; m * n];
-            for i in 0..m {
-                for j in 0..n {
-                    out[i * n + j] = a_data[i * n + j] + b_data[j];
-                }
+            let mut out = vec![0.0f32; total];
+            for i in 0..total {
+                out[i] = a_data[i] + b_data[i % n];
             }
             Tensor::from_vec(out, self.shape.clone(), &self.backend)
         } else {

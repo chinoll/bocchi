@@ -6,7 +6,7 @@ use bocchi_core::nn::linear::Linear;
 use bocchi_core::nn::norm::{GroupNorm, LayerNorm};
 use bocchi_core::nn::Module;
 use bocchi_core::weights::SafeTensorsLoader;
-use bocchi_core::{Conv2dConfig, Result, Tensor};
+use bocchi_core::{Conv2dConfig, Result, Shape, Tensor};
 
 use super::blocks::{
     sinusoidal_embedding, BasicTransformerBlock, CrossAttnDownBlock, CrossAttnUpBlock,
@@ -152,7 +152,7 @@ impl<B: Backend> UNet2DConditionModel<B> {
         // The initial conv output is itself a residual
         all_residuals.push(h.clone());
 
-        for down_block in &self.down_blocks {
+        for (bi, down_block) in self.down_blocks.iter().enumerate() {
             let (out, residuals) = down_block.forward(&h, &t_emb, encoder_hidden_states)?;
             h = out;
             all_residuals.extend(residuals);
@@ -162,7 +162,7 @@ impl<B: Backend> UNet2DConditionModel<B> {
         h = self.mid_block.forward(&h, &t_emb, encoder_hidden_states)?;
 
         // 5. Up blocks — consume residuals in reverse
-        for up_block in &self.up_blocks {
+        for (ui, up_block) in self.up_blocks.iter().enumerate() {
             // Each up block consumes `layers_per_block + 1` residuals (or
             // `layers_per_block` if no downsampler was present in the
             // corresponding down block). We pop from the end.
@@ -171,14 +171,11 @@ impl<B: Backend> UNet2DConditionModel<B> {
                 UpBlockType::Plain(b) => b.resnets_len(),
             };
             let split_at = all_residuals.len().saturating_sub(n_residuals);
+            // drain(split_at..) gets the tail in forward order; .rev() puts them
+            // in reverse order (most-recent first), matching PyTorch's pop-from-end
+            // consumption order.
             let skip_connections: Vec<Tensor<B>> =
                 all_residuals.drain(split_at..).rev().collect();
-            // The skip connections are now in reverse order (most recent first),
-            // which matches how the up block iterates over its resnets.
-            // Actually, we need them in forward order for indexing. Let's
-            // reverse back:
-            let skip_connections: Vec<Tensor<B>> =
-                skip_connections.into_iter().rev().collect();
 
             h = up_block.forward(&h, &t_emb, encoder_hidden_states, &skip_connections)?;
         }
@@ -353,6 +350,31 @@ fn load_linear<B: Backend>(
     Ok(Linear::new(weight, bias))
 }
 
+/// Load a Linear layer, squeezing 4D [out, in, 1, 1] conv weights to 2D [out, in].
+///
+/// In diffusers, `proj_in`/`proj_out` of `Transformer2DModel` are stored as
+/// 1x1 Conv2d weights but used as linear projections.
+fn load_linear_squeeze<B: Backend>(
+    loader: &SafeTensorsLoader,
+    backend: &B,
+    prefix: &str,
+) -> Result<Linear<B>> {
+    let load = |name: &str| -> Result<Tensor<B>> {
+        let (storage, shape, dtype) = loader.load_tensor(name, backend)?;
+        Ok(Tensor::from_storage(storage, shape, dtype, backend))
+    };
+
+    let weight = load(&format!("{prefix}.weight"))?;
+    let weight = if weight.shape().dims().len() == 4 {
+        let dims = weight.shape().dims();
+        weight.reshape(Shape::new(vec![dims[0], dims[1]]))?
+    } else {
+        weight
+    };
+    let bias = load(&format!("{prefix}.bias")).ok();
+    Ok(Linear::new(weight, bias))
+}
+
 /// Load a Conv2d layer from the safetensors file.
 fn load_conv2d<B: Backend>(
     loader: &SafeTensorsLoader,
@@ -448,8 +470,10 @@ fn load_basic_transformer_block<B: Backend>(
     prefix: &str,
     channels: usize,
 ) -> Result<BasicTransformerBlock<B>> {
-    let num_heads = channels / config.attention_head_dim;
-    let head_dim = config.attention_head_dim;
+    // In SD1.5, attention_head_dim is the number of attention heads (not the dim per head).
+    // Example: channels=320, attention_head_dim=8 → 8 heads, head_dim=40
+    let num_heads = config.attention_head_dim;
+    let head_dim = channels / config.attention_head_dim;
 
     Ok(BasicTransformerBlock::new(
         load_layer_norm(loader, backend, &format!("{prefix}.norm1"), config.norm_eps)?,
@@ -489,7 +513,7 @@ fn load_transformer_2d<B: Backend>(
             config.norm_num_groups,
             config.norm_eps,
         )?,
-        load_linear(loader, backend, &format!("{prefix}.proj_in"))?,
+        load_linear_squeeze(loader, backend, &format!("{prefix}.proj_in"))?,
         load_basic_transformer_block(
             loader,
             backend,
@@ -497,7 +521,7 @@ fn load_transformer_2d<B: Backend>(
             &format!("{prefix}.transformer_blocks.0"),
             channels,
         )?,
-        load_linear(loader, backend, &format!("{prefix}.proj_out"))?,
+        load_linear_squeeze(loader, backend, &format!("{prefix}.proj_out"))?,
     ))
 }
 

@@ -44,7 +44,7 @@ pub use storage::CudaStorage;
 /// the same CUDA stream, which our single-stream design guarantees.
 /// The `Cudnn` safe wrapper in cudarc is `!Send + !Sync`, so we wrap the
 /// raw handle ourselves.
-pub(crate) struct CachedCudnnHandle {
+pub struct CachedCudnnHandle {
     handle: cudnn::sys::cudnnHandle_t,
 }
 
@@ -429,6 +429,7 @@ impl Backend for CudaBackend {
         dtype: DType,
     ) -> Result<Self::Storage> {
         attention::attention(
+            &self.cudnn,
             &self.module,
             &self.blas,
             &self.stream,
@@ -527,3 +528,4 @@ impl ConcurrentBackend for CudaBackend {
             .map_err(|e| BocchiError::BackendError(format!("CUDA sync: {e}")))
     }
 }
+

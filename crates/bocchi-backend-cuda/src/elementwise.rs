@@ -9,15 +9,15 @@
 //! native format -- no separate cast buffers are allocated.
 //!
 //! cudarc 0.16 API:
-//!   - `ctx.load_module(Ptx::from_src(ptx_string))` -> `Arc<CudaModule>`
+//!   - `cudarc::nvrtc::compile_ptx(cuda_c_source)` compiles CUDA C to PTX via NVRTC
+//!   - `ctx.load_module(ptx)` -> `Arc<CudaModule>`
 //!   - `module.load_function("name")` -> `CudaFunction`
 //!   - `stream.launch_builder(&func).arg(&x).arg(&y).launch(cfg)`
 
 use std::sync::Arc;
 
 use bocchi_core::{BocchiError, DType, Result, Shape};
-use cudarc::driver::{CudaModule, CudaStream, LaunchConfig};
-use cudarc::nvrtc::Ptx;
+use cudarc::driver::{CudaModule, CudaStream, LaunchConfig, PushKernelArg};
 
 use crate::kernels;
 use crate::memory::driver_err;
@@ -722,10 +722,65 @@ pub fn chunk(
 // Public helper for loading the module (used by other submodules)
 // ---------------------------------------------------------------------------
 
-/// Load the elementwise PTX module. Called once during `CudaBackend::new`.
+/// Load the elementwise kernel module. Called once during `CudaBackend::new`.
+///
+/// Compiles the CUDA C source to PTX via NVRTC at runtime, then loads the
+/// resulting module into the current CUDA context.
 pub fn load_elementwise_module(
     ctx: &Arc<cudarc::driver::CudaContext>,
 ) -> Result<Arc<CudaModule>> {
-    let ptx = Ptx::from_src(kernels::full_elementwise_ptx());
+    // Detect CUDA toolkit include path for cuda_fp16.h / cuda_bf16.h
+    let include_paths = find_cuda_include_paths();
+
+    let opts = cudarc::nvrtc::CompileOptions {
+        include_paths,
+        ..Default::default()
+    };
+
+    let ptx =
+        cudarc::nvrtc::compile_ptx_with_opts(kernels::cuda_source(), opts).map_err(|e| {
+            BocchiError::BackendError(format!("NVRTC compile: {e}"))
+        })?;
     ctx.load_module(ptx).map_err(driver_err)
+}
+
+/// Find CUDA toolkit include directories for NVRTC.
+fn find_cuda_include_paths() -> Vec<String> {
+    // Try CUDA_PATH, CUDA_HOME, then common paths
+    let candidates: Vec<std::path::PathBuf> = [
+        std::env::var("CUDA_PATH").ok().map(std::path::PathBuf::from),
+        std::env::var("CUDA_HOME").ok().map(std::path::PathBuf::from),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(
+        [
+            "/usr/local/cuda",
+            "/usr/lib/cuda",
+            "/opt/cuda",
+        ]
+        .iter()
+        .map(std::path::PathBuf::from),
+    )
+    // Also check nvcc location to infer the toolkit root
+    .chain(
+        std::process::Command::new("which")
+            .arg("nvcc")
+            .output()
+            .ok()
+            .and_then(|o| {
+                let s = String::from_utf8(o.stdout).ok()?;
+                let p = std::path::Path::new(s.trim()).parent()?.parent()?;
+                Some(p.to_path_buf())
+            })
+            .into_iter(),
+    )
+    .collect();
+
+    candidates
+        .into_iter()
+        .map(|p| p.join("include"))
+        .filter(|p| p.join("cuda_fp16.h").exists())
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect()
 }

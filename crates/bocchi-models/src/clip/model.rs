@@ -396,16 +396,20 @@ impl<B: Backend> ClipTextModel<B> {
 
         // 1. Embeddings (token + position).
         let mut x = self.embeddings.forward(token_ids, &backend)?;
+        x.debug_print("  clip: embeddings")?;
 
         // 2. Encoder layers.
-        for layer in &self.encoder_layers {
+        for (i, layer) in self.encoder_layers.iter().enumerate() {
             x = layer.forward(&x)?;
+            x.debug_print(&format!("  clip: layer_{i}"))?;
         }
 
         // 3. Final layer norm.
         let x = x.reshape(Shape::new(vec![seq_len, hidden]))?;
         let x = self.final_layer_norm.forward(&x)?;
-        x.reshape(Shape::new(vec![1, seq_len, hidden]))
+        let x = x.reshape(Shape::new(vec![1, seq_len, hidden]))?;
+        x.debug_print("  clip: final_layer_norm")?;
+        Ok(x)
     }
 
     /// Load a CLIP text model from a SafeTensors file.

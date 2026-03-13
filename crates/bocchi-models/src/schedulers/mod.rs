@@ -57,6 +57,17 @@ pub trait Scheduler<B: Backend>: Send + Sync {
     fn name(&self) -> &str;
     fn set_timesteps(&mut self, num_inference_steps: usize);
     fn timesteps(&self) -> &[f64];
+    /// Scale factor for the initial latent noise.
+    fn init_noise_sigma(&self) -> f64 {
+        1.0
+    }
+    /// Scale the model input at the given timestep.
+    ///
+    /// For Euler, this divides by `sqrt(sigma^2 + 1)`. Other schedulers
+    /// return the input unchanged (scale factor = 1.0).
+    fn scale_model_input(&self, _timestep: f64) -> f64 {
+        1.0
+    }
     fn step(
         &self,
         model_output: &Tensor<B>,

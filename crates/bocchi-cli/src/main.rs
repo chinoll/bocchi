@@ -2,7 +2,9 @@ use std::path::Path;
 
 use clap::{Parser, Subcommand};
 
-use bocchi_core::Backend;
+use bocchi_core::tensor::Tensor;
+use bocchi_core::nn::{GroupNorm, LayerNorm, Linear, Module};
+use bocchi_core::{Backend, DType, Shape};
 use bocchi_core::CpuBackend;
 use bocchi_models::guidance::GuidanceConfig;
 use bocchi_models::model::GenerateParams;
@@ -103,6 +105,25 @@ enum Commands {
     Info {
         /// Model source: HuggingFace repo ID or local directory path
         model: String,
+    },
+
+    /// Debug: compare individual components against PyTorch reference outputs
+    Debug {
+        /// Model source: HuggingFace repo ID or local directory path
+        #[arg(short, long)]
+        model: String,
+
+        /// Device (cpu or cuda:N)
+        #[arg(long, default_value = "cuda:0")]
+        device: String,
+
+        /// Directory containing PyTorch reference tensors (raw f32 binary)
+        #[arg(long, default_value = "/tmp/bocchi_ref")]
+        ref_dir: String,
+
+        /// Component to test: clip, unet, vae, or all
+        #[arg(long, default_value = "all")]
+        component: String,
     },
 }
 
@@ -349,6 +370,46 @@ fn main() {
             eprintln!("Download complete. Files are cached locally.");
         }
 
+        Commands::Debug {
+            model,
+            device,
+            ref_dir,
+            component,
+        } => {
+            if device == "cpu" {
+                let backend = CpuBackend;
+                run_debug(backend, &model, &ref_dir, &component);
+            } else if device.starts_with("cuda:") {
+                #[cfg(feature = "cuda")]
+                {
+                    let device_id = match parse_cuda_device(&device) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            std::process::exit(1);
+                        }
+                    };
+                    let backend = match CudaBackend::new(device_id) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            eprintln!("Failed to initialize CUDA: {e}");
+                            std::process::exit(1);
+                        }
+                    };
+                    eprintln!("Using CUDA device: {}", backend.device_name());
+                    run_debug(backend, &model, &ref_dir, &component);
+                }
+                #[cfg(not(feature = "cuda"))]
+                {
+                    eprintln!("CUDA not compiled in. Rebuild with --features cuda");
+                    std::process::exit(1);
+                }
+            } else {
+                eprintln!("Invalid device: '{device}'");
+                std::process::exit(1);
+            }
+        }
+
         Commands::Info { model } => {
             if is_local_path(&model) {
                 let index_path = Path::new(&model).join("model_index.json");
@@ -385,4 +446,428 @@ fn main() {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Debug: component-by-component comparison with PyTorch
+// ---------------------------------------------------------------------------
+
+fn run_debug<B: Backend>(backend: B, model_source: &str, ref_dir: &str, component: &str) {
+    eprintln!("=== Bocchi Debug Mode ===");
+    eprintln!("Model: {model_source}");
+    eprintln!("Reference dir: {ref_dir}");
+    eprintln!("Component: {component}");
+    eprintln!();
+
+    let test_ops = component == "all" || component == "ops";
+    let test_clip = component == "all" || component == "clip";
+    let test_unet = component == "all" || component == "unet";
+    let test_vae = component == "all" || component == "vae";
+
+    // Basic ops don't need the model
+    if test_ops {
+        debug_basic_ops(&backend, ref_dir);
+    }
+
+    // Model-dependent tests
+    if test_clip || test_unet || test_vae {
+        eprintln!("Loading model...");
+        let model = if is_local_path(model_source) {
+            DiffusionModel::from_local(Path::new(model_source), &backend)
+        } else {
+            DiffusionModel::from_pretrained(model_source, &backend)
+        };
+        let model = match model {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("Failed to load model: {e}");
+                std::process::exit(1);
+            }
+        };
+        eprintln!("Model loaded.\n");
+
+        if test_clip {
+            debug_clip(&model, &backend, ref_dir);
+        }
+        if test_unet {
+            debug_unet(&model, &backend, ref_dir);
+        }
+        if test_vae {
+            debug_vae(&model, &backend, ref_dir);
+        }
+    }
+}
+
+fn debug_basic_ops<B: Backend>(backend: &B, ref_dir: &str) {
+    let ops_dir = format!("{ref_dir}/ops");
+    if !Path::new(&ops_dir).exists() {
+        eprintln!("Op references not found at {ops_dir}");
+        eprintln!("Run: python scripts/save_op_references.py");
+        return;
+    }
+
+    eprintln!("========================================");
+    eprintln!("  Basic Operations Tests");
+    eprintln!("========================================");
+
+    // --- LayerNorm ---
+    eprintln!("\n--- LayerNorm (identity weights) ---");
+    if let Ok(()) = (|| -> bocchi_core::Result<()> {
+        let input = Tensor::from_raw_f32_file(&format!("{ops_dir}/ln_input.bin"), Shape::new(vec![77, 768]), backend)?;
+        let expected = Tensor::from_raw_f32_file(&format!("{ops_dir}/ln_output.bin"), Shape::new(vec![77, 768]), backend)?;
+        let weight = Tensor::from_raw_f32_file(&format!("{ops_dir}/ln_weight.bin"), Shape::new(vec![768]), backend)?;
+        let bias = Tensor::from_raw_f32_file(&format!("{ops_dir}/ln_bias.bin"), Shape::new(vec![768]), backend)?;
+
+        let ln = LayerNorm::new(weight, bias, 1e-5);
+        let output = ln.forward(&input)?;
+        output.compare_with(&expected, "LayerNorm(identity)")?;
+        Ok(())
+    })() {
+    } else {
+        eprintln!("  LayerNorm test failed to run");
+    }
+
+    eprintln!("\n--- LayerNorm (non-trivial weights) ---");
+    if let Ok(()) = (|| -> bocchi_core::Result<()> {
+        let input = Tensor::from_raw_f32_file(&format!("{ops_dir}/ln2_input.bin"), Shape::new(vec![77, 768]), backend)?;
+        let expected = Tensor::from_raw_f32_file(&format!("{ops_dir}/ln2_output.bin"), Shape::new(vec![77, 768]), backend)?;
+        let weight = Tensor::from_raw_f32_file(&format!("{ops_dir}/ln2_weight.bin"), Shape::new(vec![768]), backend)?;
+        let bias = Tensor::from_raw_f32_file(&format!("{ops_dir}/ln2_bias.bin"), Shape::new(vec![768]), backend)?;
+
+        let ln = LayerNorm::new(weight, bias, 1e-5);
+        let output = ln.forward(&input)?;
+        output.compare_with(&expected, "LayerNorm(weighted)")?;
+        Ok(())
+    })() {
+    } else {
+        eprintln!("  LayerNorm test failed to run");
+    }
+
+    // --- Linear ---
+    eprintln!("\n--- Linear ---");
+    if let Ok(()) = (|| -> bocchi_core::Result<()> {
+        let input = Tensor::from_raw_f32_file(&format!("{ops_dir}/linear_input.bin"), Shape::new(vec![77, 768]), backend)?;
+        let expected = Tensor::from_raw_f32_file(&format!("{ops_dir}/linear_output.bin"), Shape::new(vec![77, 768]), backend)?;
+        let weight = Tensor::from_raw_f32_file(&format!("{ops_dir}/linear_weight.bin"), Shape::new(vec![768, 768]), backend)?;
+        let bias = Tensor::from_raw_f32_file(&format!("{ops_dir}/linear_bias.bin"), Shape::new(vec![768]), backend)?;
+
+        let linear = Linear::new(weight, Some(bias));
+        let output = linear.forward(&input)?;
+        output.compare_with(&expected, "Linear")?;
+        Ok(())
+    })() {
+    } else {
+        eprintln!("  Linear test failed to run");
+    }
+
+    // --- Matmul ---
+    eprintln!("\n--- Matmul ---");
+    if let Ok(()) = (|| -> bocchi_core::Result<()> {
+        let a = Tensor::from_raw_f32_file(&format!("{ops_dir}/mm_a.bin"), Shape::new(vec![77, 768]), backend)?;
+        let b = Tensor::from_raw_f32_file(&format!("{ops_dir}/mm_b.bin"), Shape::new(vec![768, 768]), backend)?;
+        let expected = Tensor::from_raw_f32_file(&format!("{ops_dir}/mm_out.bin"), Shape::new(vec![77, 768]), backend)?;
+
+        let output = a.matmul(&b)?;
+        output.compare_with(&expected, "Matmul")?;
+        Ok(())
+    })() {
+    } else {
+        eprintln!("  Matmul test failed to run");
+    }
+
+    // --- Softmax ---
+    eprintln!("\n--- Softmax ---");
+    if let Ok(()) = (|| -> bocchi_core::Result<()> {
+        let input = Tensor::from_raw_f32_file(&format!("{ops_dir}/softmax_input.bin"), Shape::new(vec![12, 77, 77]), backend)?;
+        let expected = Tensor::from_raw_f32_file(&format!("{ops_dir}/softmax_output.bin"), Shape::new(vec![12, 77, 77]), backend)?;
+
+        let output = input.softmax(-1)?;
+        output.compare_with(&expected, "Softmax")?;
+        Ok(())
+    })() {
+    } else {
+        eprintln!("  Softmax test failed to run");
+    }
+
+    // --- GroupNorm ---
+    eprintln!("\n--- GroupNorm (32 groups, 320 channels) ---");
+    if let Ok(()) = (|| -> bocchi_core::Result<()> {
+        let input = Tensor::from_raw_f32_file(&format!("{ops_dir}/gn_input.bin"), Shape::new(vec![1, 320, 64, 64]), backend)?;
+        let expected = Tensor::from_raw_f32_file(&format!("{ops_dir}/gn_output.bin"), Shape::new(vec![1, 320, 64, 64]), backend)?;
+        let weight = Tensor::from_raw_f32_file(&format!("{ops_dir}/gn_weight.bin"), Shape::new(vec![320]), backend)?;
+        let bias = Tensor::from_raw_f32_file(&format!("{ops_dir}/gn_bias.bin"), Shape::new(vec![320]), backend)?;
+
+        let gn = GroupNorm::new(weight, bias, 32, 1e-5);
+        let output = gn.forward(&input)?;
+        output.compare_with(&expected, "GroupNorm")?;
+        Ok(())
+    })() {
+    } else {
+        eprintln!("  GroupNorm test failed to run");
+    }
+
+    // --- Multi-Head Attention (self-attention) ---
+    eprintln!("\n--- Multi-Head Attention (self-attn, 40 heads, head_dim=8) ---");
+    if let Ok(()) = (|| -> bocchi_core::Result<()> {
+        let q = Tensor::from_raw_f32_file(&format!("{ops_dir}/mha_q.bin"), Shape::new(vec![1, 64, 320]), backend)?;
+        let k = Tensor::from_raw_f32_file(&format!("{ops_dir}/mha_k.bin"), Shape::new(vec![1, 64, 320]), backend)?;
+        let v = Tensor::from_raw_f32_file(&format!("{ops_dir}/mha_v.bin"), Shape::new(vec![1, 64, 320]), backend)?;
+        let expected = Tensor::from_raw_f32_file(&format!("{ops_dir}/mha_output.bin"), Shape::new(vec![1, 64, 320]), backend)?;
+
+        let attn_cfg = bocchi_core::AttnConfig {
+            num_heads: 40,
+            head_dim: 8,
+            causal: false,
+            scale: None,
+        };
+        let mask_storage: Option<&<B as Backend>::Storage> = None;
+        let attn_out_storage = backend.attention(
+            q.storage(), q.shape(),
+            k.storage(), k.shape(),
+            v.storage(), v.shape(),
+            mask_storage,
+            &attn_cfg,
+            q.dtype(),
+        )?;
+        let output = Tensor::from_storage(attn_out_storage, q.shape().clone(), q.dtype(), backend);
+        output.compare_with(&expected, "MHA(self-attn)")?;
+        Ok(())
+    })() {
+    } else {
+        eprintln!("  MHA self-attn test failed to run");
+    }
+
+    // --- Cross-Attention ---
+    eprintln!("\n--- Cross-Attention (40 heads, head_dim=8) ---");
+    if let Ok(()) = (|| -> bocchi_core::Result<()> {
+        let q = Tensor::from_raw_f32_file(&format!("{ops_dir}/ca_q.bin"), Shape::new(vec![1, 64, 320]), backend)?;
+        let k = Tensor::from_raw_f32_file(&format!("{ops_dir}/ca_k.bin"), Shape::new(vec![1, 77, 320]), backend)?;
+        let v = Tensor::from_raw_f32_file(&format!("{ops_dir}/ca_v.bin"), Shape::new(vec![1, 77, 320]), backend)?;
+        let expected = Tensor::from_raw_f32_file(&format!("{ops_dir}/ca_output.bin"), Shape::new(vec![1, 64, 320]), backend)?;
+
+        let attn_cfg = bocchi_core::AttnConfig {
+            num_heads: 40,
+            head_dim: 8,
+            causal: false,
+            scale: None,
+        };
+        let mask_storage: Option<&<B as Backend>::Storage> = None;
+        let attn_out_storage = backend.attention(
+            q.storage(), q.shape(),
+            k.storage(), k.shape(),
+            v.storage(), v.shape(),
+            mask_storage,
+            &attn_cfg,
+            q.dtype(),
+        )?;
+        let output = Tensor::from_storage(attn_out_storage, q.shape().clone(), q.dtype(), backend);
+        output.compare_with(&expected, "CrossAttn")?;
+        Ok(())
+    })() {
+    } else {
+        eprintln!("  Cross-attention test failed to run");
+    }
+
+    // --- UNet timestep embedding ---
+    eprintln!("\n--- UNet Sinusoidal Embedding (t=500) ---");
+    if let Ok(()) = (|| -> bocchi_core::Result<()> {
+        let expected = Tensor::from_raw_f32_file(&format!("{ops_dir}/unet_time_proj.bin"), Shape::new(vec![1, 320]), backend)?;
+        let bocchi_emb = bocchi_models::unet::blocks::sinusoidal_embedding(500.0, 320, backend)?;
+        bocchi_emb.compare_with(&expected, "SinusoidalEmb(t=500)")?;
+        Ok(())
+    })() {
+    } else {
+        eprintln!("  Sinusoidal embedding test failed to run");
+    }
+
+    eprintln!();
+}
+
+fn debug_clip<B: Backend>(model: &DiffusionModel<B>, _backend: &B, ref_dir: &str) {
+    eprintln!("========================================");
+    eprintln!("  CLIP Text Encoder Comparison");
+    eprintln!("========================================");
+
+    let ref_path = format!("{ref_dir}/clip_output.bin");
+    if !Path::new(&ref_path).exists() {
+        eprintln!("  Reference not found: {ref_path}");
+        eprintln!("  Run: python scripts/save_reference_inputs.py");
+        return;
+    }
+
+    // Load PyTorch reference output
+    let clip_ref = match Tensor::from_raw_f32_file(
+        &ref_path,
+        Shape::new(vec![1, 77, 768]),
+        _backend,
+    ) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("  Failed to load reference: {e}");
+            return;
+        }
+    };
+    clip_ref.debug_print("  pytorch_clip_output").ok();
+
+    // Run bocchi CLIP with same prompt "a cat"
+    let prompt = "a cat";
+    let tokens = model.tokenizer.encode(prompt);
+    eprintln!("  tokens (first 10): {:?}", &tokens[..tokens.len().min(10)]);
+
+    let clip_model = match &model.text_encoder {
+        bocchi_models::TextEncoder::Clip(c) => c,
+        _ => {
+            eprintln!("  Skipping: not a single CLIP model");
+            return;
+        }
+    };
+
+    match clip_model.forward(&tokens) {
+        Ok(bocchi_out) => {
+            bocchi_out.debug_print("  bocchi_clip_output").ok();
+            bocchi_out.compare_with(&clip_ref, "  CLIP(final)").ok();
+        }
+        Err(e) => eprintln!("  CLIP forward failed: {e}"),
+    }
+
+    // Per-layer comparison if references exist
+    let ops_dir = format!("{ref_dir}/ops");
+    if Path::new(&format!("{ops_dir}/clip_embeddings.bin")).exists() {
+        eprintln!("\n  --- CLIP Per-Layer Comparison ---");
+        // Note: bocchi already prints per-layer debug_print during forward(),
+        // so we just need to compare the stats with PyTorch references
+        for i in 0..12 {
+            let ref_path = format!("{ops_dir}/clip_layer_{i}.bin");
+            if Path::new(&ref_path).exists() {
+                if let Ok(ref_tensor) = Tensor::from_raw_f32_file(&ref_path, Shape::new(vec![1, 77, 768]), _backend) {
+                    ref_tensor.debug_print(&format!("  pytorch_clip_layer_{i}")).ok();
+                }
+            }
+        }
+    }
+    eprintln!();
+}
+
+fn debug_unet<B: Backend>(model: &DiffusionModel<B>, backend: &B, ref_dir: &str) {
+    eprintln!("========================================");
+    eprintln!("  UNet Single-Step Comparison (t=500)");
+    eprintln!("========================================");
+
+    // Load reference files
+    let latent_path = format!("{ref_dir}/unet_input_latent.bin");
+    let clip_path = format!("{ref_dir}/clip_output.bin");
+    let ref_cond_path = format!("{ref_dir}/unet_output_cond.bin");
+    let ref_uncond_path = format!("{ref_dir}/unet_output_uncond.bin");
+    let uncond_clip_path = format!("{ref_dir}/uncond_output.bin");
+
+    for p in [&latent_path, &clip_path, &ref_cond_path] {
+        if !Path::new(p).exists() {
+            eprintln!("  Reference not found: {p}");
+            eprintln!("  Run: python scripts/save_reference_inputs.py");
+            return;
+        }
+    }
+
+    let latent = Tensor::from_raw_f32_file(&latent_path, Shape::new(vec![1, 4, 64, 64]), backend).unwrap();
+    let clip_emb = Tensor::from_raw_f32_file(&clip_path, Shape::new(vec![1, 77, 768]), backend).unwrap();
+    let unet_ref_cond = Tensor::from_raw_f32_file(&ref_cond_path, Shape::new(vec![1, 4, 64, 64]), backend).unwrap();
+
+    latent.debug_print("  pytorch_unet_input").ok();
+    clip_emb.debug_print("  pytorch_clip_emb").ok();
+    unet_ref_cond.debug_print("  pytorch_unet_output_cond").ok();
+
+    let unet = match &model.denoiser {
+        bocchi_models::Denoiser::UNet(u) => u,
+    };
+
+    // Run UNet with t=500 (same as PyTorch reference)
+    let timestep = 500.0;
+    match unet.forward(&latent, timestep, &clip_emb) {
+        Ok(bocchi_out) => {
+            bocchi_out.debug_print("  bocchi_unet_output_cond").ok();
+            bocchi_out.compare_with(&unet_ref_cond, "  UNet(cond)").ok();
+        }
+        Err(e) => eprintln!("  UNet cond forward failed: {e}"),
+    }
+
+    // Also test unconditional if reference exists
+    if Path::new(&ref_uncond_path).exists() && Path::new(&uncond_clip_path).exists() {
+        let uncond_emb = Tensor::from_raw_f32_file(&uncond_clip_path, Shape::new(vec![1, 77, 768]), backend).unwrap();
+        let unet_ref_uncond = Tensor::from_raw_f32_file(&ref_uncond_path, Shape::new(vec![1, 4, 64, 64]), backend).unwrap();
+        unet_ref_uncond.debug_print("  pytorch_unet_output_uncond").ok();
+
+        match unet.forward(&latent, timestep, &uncond_emb) {
+            Ok(bocchi_out) => {
+                bocchi_out.debug_print("  bocchi_unet_output_uncond").ok();
+                bocchi_out.compare_with(&unet_ref_uncond, "  UNet(uncond)").ok();
+            }
+            Err(e) => eprintln!("  UNet uncond forward failed: {e}"),
+        }
+    }
+
+    // Per-block comparison if references exist
+    let ops_dir = format!("{ref_dir}/ops");
+    eprintln!("\n  --- UNet Per-Block Comparison (bocchi vs pytorch) ---");
+    let block_shapes: &[(&str, &[usize])] = &[
+        ("unet_conv_in", &[1, 320, 64, 64]),
+        ("unet_down_block_0", &[1, 320, 32, 32]),
+        ("unet_down_block_1", &[1, 640, 16, 16]),
+        ("unet_down_block_2", &[1, 1280, 8, 8]),
+        ("unet_down_block_3", &[1, 1280, 8, 8]),
+        ("unet_mid_block", &[1, 1280, 8, 8]),
+        ("unet_up_block_0", &[1, 1280, 16, 16]),
+        ("unet_up_block_1", &[1, 1280, 32, 32]),
+        ("unet_up_block_2", &[1, 640, 64, 64]),
+        ("unet_up_block_3", &[1, 320, 64, 64]),
+        ("unet_final", &[1, 4, 64, 64]),
+    ];
+    for (name, shape) in block_shapes {
+        let ref_path = format!("{ops_dir}/{name}.bin");
+        if Path::new(&ref_path).exists() {
+            if let Ok(ref_tensor) = Tensor::from_raw_f32_file(&ref_path, Shape::new(shape.to_vec()), backend) {
+                ref_tensor.debug_print(&format!("  pytorch_{name}")).ok();
+            }
+        }
+    }
+    eprintln!();
+}
+
+fn debug_vae<B: Backend>(model: &DiffusionModel<B>, backend: &B, ref_dir: &str) {
+    eprintln!("========================================");
+    eprintln!("  VAE Decoder Comparison");
+    eprintln!("========================================");
+
+    let input_path = format!("{ref_dir}/vae_input.bin");
+    let ref_path = format!("{ref_dir}/vae_output.bin");
+
+    for p in [&input_path, &ref_path] {
+        if !Path::new(p).exists() {
+            eprintln!("  Reference not found: {p}");
+            eprintln!("  Run: python scripts/save_reference_inputs.py");
+            return;
+        }
+    }
+
+    let vae_input = Tensor::from_raw_f32_file(&input_path, Shape::new(vec![1, 4, 64, 64]), backend).unwrap();
+    let vae_ref = Tensor::from_raw_f32_file(&ref_path, Shape::new(vec![1, 3, 512, 512]), backend).unwrap();
+
+    vae_input.debug_print("  pytorch_vae_input").ok();
+    vae_ref.debug_print("  pytorch_vae_output").ok();
+
+    match model.vae_decoder.forward(&vae_input) {
+        Ok(bocchi_out) => {
+            bocchi_out.debug_print("  bocchi_vae_output").ok();
+            bocchi_out.compare_with(&vae_ref, "  VAE").ok();
+
+            // Save bocchi output for external comparison
+            let out_path = format!("{ref_dir}/bocchi_vae_output.bin");
+            if let Err(e) = bocchi_out.save_raw_f32_file(&out_path) {
+                eprintln!("  Failed to save bocchi output: {e}");
+            } else {
+                eprintln!("  Saved bocchi VAE output to: {out_path}");
+            }
+        }
+        Err(e) => eprintln!("  VAE forward failed: {e}"),
+    }
+    eprintln!();
 }

@@ -101,12 +101,11 @@ impl<B: Backend> DiffusionModel<B> {
         let text_embeddings = match &self.text_encoder {
             TextEncoder::Clip(clip) => clip.forward(&tokens)?,
             TextEncoder::DualClip(dual) => {
-                // For SDXL, use CLIP-L embeddings (768-dim) as primary.
-                // Full SDXL would concatenate CLIP-L and CLIP-G.
                 let (emb_l, _emb_g) = dual.forward(&tokens, &tokens)?;
                 emb_l
             }
         };
+        text_embeddings.debug_print("CLIP text_embeddings")?;
 
         let uncond_embeddings = if params.guidance.needs_uncond() {
             let neg = params.negative_prompt.unwrap_or("");
@@ -130,7 +129,13 @@ impl<B: Backend> DiffusionModel<B> {
         let latent_width = params.width / 8;
         let latent_shape = Shape::new(vec![1, 4, latent_height, latent_width]);
 
-        let mut latent = Tensor::randn(latent_shape, DType::F32, backend, params.seed)?;
+        let latent = Tensor::randn(latent_shape, DType::F32, backend, params.seed)?;
+        latent.debug_print("initial_noise (before sigma scaling)")?;
+        // Scale initial noise by init_noise_sigma (required for correct denoising)
+        let init_sigma = params.scheduler.init_noise_sigma();
+        info!("init_noise_sigma = {:.6}", init_sigma);
+        let mut latent = latent.mul_scalar(init_sigma)?;
+        latent.debug_print("initial_latent (after sigma scaling)")?;
 
         // --- Step 3: Denoising loop ---
         let timesteps = params.scheduler.timesteps().to_vec();
@@ -140,22 +145,37 @@ impl<B: Backend> DiffusionModel<B> {
 
         let total_steps = timesteps.len();
         for (step_idx, &t) in timesteps.iter().enumerate() {
-            info!("Step {}/{} (t={:.1})", step_idx + 1, total_steps, t);
-            let noise_pred = unet.forward(&latent, t, &text_embeddings)?;
+            let scale = params.scheduler.scale_model_input(t);
+            info!("Step {}/{} (t={:.1}, scale={:.6})", step_idx + 1, total_steps, t, scale);
+
+            let latent_input = if (scale - 1.0).abs() > 1e-10 {
+                latent.mul_scalar(scale)?
+            } else {
+                latent.clone()
+            };
+            latent_input.debug_print(&format!("  step{}_unet_input", step_idx + 1))?;
+
+            let noise_pred = unet.forward(&latent_input, t, &text_embeddings)?;
+            noise_pred.debug_print(&format!("  step{}_noise_pred_cond", step_idx + 1))?;
 
             let guided_noise = if let Some(ref uncond_emb) = uncond_embeddings {
-                let uncond_noise = unet.forward(&latent, t, uncond_emb)?;
+                let uncond_noise = unet.forward(&latent_input, t, uncond_emb)?;
+                uncond_noise.debug_print(&format!("  step{}_noise_pred_uncond", step_idx + 1))?;
                 params.guidance.apply(&noise_pred, Some(&uncond_noise), t)?
             } else {
                 params.guidance.apply(&noise_pred, None, t)?
             };
+            guided_noise.debug_print(&format!("  step{}_guided_noise", step_idx + 1))?;
 
             let output = params.scheduler.step(&guided_noise, t, &latent)?;
             latent = output.prev_sample;
+            latent.debug_print(&format!("  step{}_latent_out", step_idx + 1))?;
         }
 
         // --- Step 4: VAE decode ---
+        latent.debug_print("vae_input (final latent)")?;
         let image = self.vae_decoder.forward(&latent)?;
+        image.debug_print("vae_output (pixel space)")?;
 
         Ok(image)
     }

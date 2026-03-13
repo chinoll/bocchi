@@ -41,24 +41,38 @@ impl EulerDiscreteScheduler {
     }
 
     /// Compute evenly-spaced timesteps and corresponding sigmas.
+    ///
+    /// Uses `linspace` spacing to match the diffusers Euler scheduler.
     pub fn set_timesteps(&mut self, num_inference_steps: usize) {
-        let step_ratio =
-            self.config.num_train_timesteps as f64 / num_inference_steps as f64;
+        let n = self.config.num_train_timesteps;
 
-        // Timesteps in descending order
-        self.timesteps = (0..num_inference_steps)
-            .rev()
-            .map(|i| (i as f64 * step_ratio).round())
+        // Compute sigmas for all training timesteps
+        let all_sigmas: Vec<f64> = self
+            .alphas_cumprod
+            .iter()
+            .map(|&a| ((1.0 - a) / a).sqrt())
             .collect();
 
-        // Compute sigmas for each timestep, plus a terminal sigma of 0.0
+        // Linspace timesteps: evenly spaced from 0 to n-1, reversed
+        // e.g. for n=1000, steps=20: [999.0, 946.42, 893.84, ...]
+        let timesteps_asc: Vec<f64> = (0..num_inference_steps)
+            .map(|i| {
+                (n as f64 - 1.0) * i as f64 / (num_inference_steps as f64 - 1.0)
+            })
+            .collect();
+
+        // Reverse to descending order
+        self.timesteps = timesteps_asc.iter().copied().rev().collect();
+
+        // Interpolate sigmas at fractional timesteps
         self.sigmas = self
             .timesteps
             .iter()
             .map(|&t| {
-                let idx = t as usize;
-                let alpha_cumprod = self.alphas_cumprod[idx];
-                ((1.0 - alpha_cumprod) / alpha_cumprod).sqrt()
+                let lo = (t as usize).min(n - 2);
+                let hi = lo + 1;
+                let frac = t - lo as f64;
+                all_sigmas[lo] * (1.0 - frac) + all_sigmas[hi] * frac
             })
             .collect();
         self.sigmas.push(0.0); // terminal sigma
@@ -67,6 +81,25 @@ impl EulerDiscreteScheduler {
     /// Return the current timestep schedule.
     pub fn timesteps(&self) -> &[f64] {
         &self.timesteps
+    }
+
+    /// Initial noise sigma: `sqrt(sigma_max^2 + 1)`.
+    ///
+    /// The initial latent noise must be scaled by this factor before the
+    /// denoising loop starts.
+    pub fn init_noise_sigma(&self) -> f64 {
+        if self.sigmas.is_empty() {
+            1.0
+        } else {
+            (self.sigmas[0].powi(2) + 1.0).sqrt()
+        }
+    }
+
+    /// Scale model input by dividing by `sqrt(sigma^2 + 1)`.
+    ///
+    /// Required by the Euler scheduler before feeding latents to the UNet.
+    pub fn scale_model_input_sigma(&self, sigma: f64) -> f64 {
+        1.0 / (sigma.powi(2) + 1.0).sqrt()
     }
 }
 
@@ -81,6 +114,20 @@ impl<B: Backend> Scheduler<B> for EulerDiscreteScheduler {
 
     fn timesteps(&self) -> &[f64] {
         EulerDiscreteScheduler::timesteps(self)
+    }
+
+    fn init_noise_sigma(&self) -> f64 {
+        EulerDiscreteScheduler::init_noise_sigma(self)
+    }
+
+    fn scale_model_input(&self, timestep: f64) -> f64 {
+        let step_index = self
+            .timesteps
+            .iter()
+            .position(|&ts| ts == timestep)
+            .unwrap_or(0);
+        let sigma = self.sigmas[step_index];
+        1.0 / (sigma.powi(2) + 1.0).sqrt()
     }
 
     fn step(

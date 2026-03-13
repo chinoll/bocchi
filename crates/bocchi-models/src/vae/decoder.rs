@@ -221,9 +221,7 @@ impl<B: Backend> VaeAttention<B> {
         let k_t = k.transpose(1, 2)?;
         let attn_weights = q.matmul(&k_t)?;
         let attn_weights = attn_weights.mul_scalar(1.0 / scale)?;
-        // Note: softmax would be needed here for a full forward pass.
-        // Since CpuBackend doesn't support these ops, this path is
-        // illustrative of the architecture.
+        let attn_weights = attn_weights.softmax(-1)?;
         let attn_output = attn_weights.matmul(&v)?;
 
         // Project output
@@ -517,38 +515,33 @@ impl<B: Backend> VaeDecoder<B> {
         let num_blocks = config.block_out_channels.len();
         let mut up_blocks = Vec::with_capacity(num_blocks);
 
-        // Block channel configuration (reversed from block_out_channels):
-        // up_blocks[3]: 512 -> 512 (upsample)
-        // up_blocks[2]: 512 -> 512 (upsample)
-        // up_blocks[1]: 512 -> 256 (upsample)
-        // up_blocks[0]: 256 -> 128 (no upsample)
+        // Channel configuration follows diffusers ordering:
+        // up_blocks[0]: 512 -> 512 (upsample)
+        // up_blocks[1]: 512 -> 512 (upsample)
+        // up_blocks[2]: 512 -> 256 (upsample)
+        // up_blocks[3]: 256 -> 128 (no upsample, final block)
         let reversed_channels: Vec<usize> = config.block_out_channels.iter().copied().rev().collect();
 
-        for block_idx in 0..num_blocks {
-            let out_channels = reversed_channels[block_idx];
-            let prev_channels = if block_idx == 0 {
-                // First up_block (index 3 in weights) takes input from mid_block
+        for i in 0..num_blocks {
+            let out_channels = reversed_channels[i];
+            let prev_channels = if i == 0 {
+                // First up_block takes input from mid_block (innermost channels)
                 *config.block_out_channels.last().unwrap()
             } else {
-                reversed_channels[block_idx - 1]
+                reversed_channels[i - 1]
             };
-
-            // Weight file index: up_blocks are stored with the highest index first
-            // in processing order, so up_blocks[3] is processed first.
-            // The weight names use the original index: up_blocks.{i}
-            let weight_idx = num_blocks - 1 - block_idx;
 
             let mut resnets = Vec::with_capacity(config.num_resnets_per_block());
             for j in 0..config.num_resnets_per_block() {
                 let in_ch = if j == 0 { prev_channels } else { out_channels };
-                let prefix = format!("decoder.up_blocks.{weight_idx}.resnets.{j}");
+                let prefix = format!("decoder.up_blocks.{i}.resnets.{j}");
                 let resnet = load_resnet_block(&load, &prefix, in_ch, out_channels, &config)?;
                 resnets.push(resnet);
             }
 
-            // All blocks except the last one (up_blocks[0]) have an upsampler
-            let upsampler = if weight_idx > 0 {
-                let up_prefix = format!("decoder.up_blocks.{weight_idx}.upsamplers.0.conv");
+            // All blocks except the last one have an upsampler
+            let upsampler = if i < num_blocks - 1 {
+                let up_prefix = format!("decoder.up_blocks.{i}.upsamplers.0.conv");
                 Some(Upsample2D::new(load_conv2d(&load, &up_prefix, 1, 1)?))
             } else {
                 None

@@ -20,7 +20,7 @@
 use std::sync::Arc;
 
 use bocchi_core::{BocchiError, DType, Result, Shape};
-use cudarc::driver::{CudaModule, CudaStream, LaunchConfig};
+use cudarc::driver::{CudaModule, CudaStream, LaunchConfig, PushKernelArg};
 
 use crate::memory::driver_err;
 use crate::storage::CudaStorage;

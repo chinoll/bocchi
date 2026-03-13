@@ -45,16 +45,16 @@ impl SafeTensorsLoader {
 
         let storage = match dtype {
             DType::F32 => {
-                let floats: &[f32] = bytemuck_cast_slice(raw_data);
-                backend.from_slice_f32(floats, &shape)?
+                let floats = bytemuck_cast_slice::<f32>(raw_data);
+                backend.from_slice_f32(&floats, &shape)?
             }
             DType::F16 => {
-                let halfs: &[half::f16] = bytemuck_cast_slice(raw_data);
-                backend.from_slice_f16(halfs, &shape)?
+                let halfs = bytemuck_cast_slice::<half::f16>(raw_data);
+                backend.from_slice_f16(&halfs, &shape)?
             }
             DType::BF16 => {
-                let bfs: &[half::bf16] = bytemuck_cast_slice(raw_data);
-                backend.from_slice_bf16(bfs, &shape)?
+                let bfs = bytemuck_cast_slice::<half::bf16>(raw_data);
+                backend.from_slice_bf16(&bfs, &shape)?
             }
             _ => {
                 return Err(BocchiError::WeightError(format!(
@@ -67,16 +67,28 @@ impl SafeTensorsLoader {
     }
 }
 
-/// Reinterpret a byte slice as a typed slice.
+/// Reinterpret a byte slice as a typed slice, handling potentially unaligned data.
 ///
-/// # Safety
-/// The caller must ensure the data is properly aligned and the byte length
-/// is an exact multiple of `size_of::<T>()`. SafeTensors guarantees alignment
-/// for its stored tensor data.
-fn bytemuck_cast_slice<T: Copy>(data: &[u8]) -> &[T] {
-    let ptr = data.as_ptr() as *const T;
-    let len = data.len() / std::mem::size_of::<T>();
-    unsafe { std::slice::from_raw_parts(ptr, len) }
+/// If the data is properly aligned, this returns a zero-copy view.
+/// Otherwise, it copies the data into an aligned `Vec<T>`.
+fn bytemuck_cast_slice<T: Copy>(data: &[u8]) -> std::borrow::Cow<'_, [T]> {
+    let elem_size = std::mem::size_of::<T>();
+    let align = std::mem::align_of::<T>();
+    let len = data.len() / elem_size;
+
+    if data.as_ptr() as usize % align == 0 {
+        // Data is properly aligned -- zero-copy view.
+        let ptr = data.as_ptr() as *const T;
+        std::borrow::Cow::Borrowed(unsafe { std::slice::from_raw_parts(ptr, len) })
+    } else {
+        // Unaligned -- copy into an aligned Vec.
+        let mut aligned = Vec::<T>::with_capacity(len);
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), aligned.as_mut_ptr() as *mut u8, len * elem_size);
+            aligned.set_len(len);
+        }
+        std::borrow::Cow::Owned(aligned)
+    }
 }
 
 fn convert_dtype(st_dtype: safetensors::Dtype) -> Result<DType> {

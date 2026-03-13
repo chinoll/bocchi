@@ -20,6 +20,8 @@ use bocchi_core::{BocchiError, DType, Result, Shape};
 use cudarc::cudnn::sys as cudnn_sys;
 use cudarc::driver::CudaStream;
 
+use cudarc::driver::{DevicePtr, DevicePtrMut};
+
 use crate::memory::driver_err;
 use crate::storage::CudaStorage;
 use crate::CachedCudnnHandle;
@@ -202,10 +204,10 @@ fn activation(
                     act_desc.0,
                     &alpha as *const f32 as *const c_void,
                     x_desc.0,
-                    x.device_ptr().0 as *const c_void,
+                    x.device_ptr(stream).0 as *const c_void,
                     &beta as *const f32 as *const c_void,
                     y_desc.0,
-                    y.device_ptr_mut().0 as *mut c_void,
+                    y.device_ptr_mut(stream).0 as *mut c_void,
                 )
             })?;
             Ok(CudaStorage::F32(y))
@@ -219,10 +221,10 @@ fn activation(
                     act_desc.0,
                     &alpha as *const f32 as *const c_void,
                     x_desc.0,
-                    x.device_ptr().0 as *const c_void,
+                    x.device_ptr(stream).0 as *const c_void,
                     &beta as *const f32 as *const c_void,
                     y_desc.0,
-                    y.device_ptr_mut().0 as *mut c_void,
+                    y.device_ptr_mut(stream).0 as *mut c_void,
                 )
             })?;
             Ok(CudaStorage::F16(y))
@@ -236,10 +238,10 @@ fn activation(
                     act_desc.0,
                     &alpha as *const f32 as *const c_void,
                     x_desc.0,
-                    x.device_ptr().0 as *const c_void,
+                    x.device_ptr(stream).0 as *const c_void,
                     &beta as *const f32 as *const c_void,
                     y_desc.0,
-                    y.device_ptr_mut().0 as *mut c_void,
+                    y.device_ptr_mut(stream).0 as *mut c_void,
                 )
             })?;
             Ok(CudaStorage::BF16(y))
@@ -322,13 +324,13 @@ fn op_tensor(
                     op_desc.0,
                     &alpha1 as *const f32 as *const c_void,
                     desc.0,
-                    a_data.device_ptr().0 as *const c_void,
+                    a_data.device_ptr(stream).0 as *const c_void,
                     &alpha2 as *const f32 as *const c_void,
                     desc.0,
-                    b_data.device_ptr().0 as *const c_void,
+                    b_data.device_ptr(stream).0 as *const c_void,
                     &beta as *const f32 as *const c_void,
                     desc.0,
-                    c_data.device_ptr_mut().0 as *mut c_void,
+                    c_data.device_ptr_mut(stream).0 as *mut c_void,
                 )
             })?;
             Ok(CudaStorage::F32(c_data))
@@ -343,13 +345,13 @@ fn op_tensor(
                     op_desc.0,
                     &alpha1 as *const f32 as *const c_void,
                     desc.0,
-                    a_data.device_ptr().0 as *const c_void,
+                    a_data.device_ptr(stream).0 as *const c_void,
                     &alpha2 as *const f32 as *const c_void,
                     desc.0,
-                    b_data.device_ptr().0 as *const c_void,
+                    b_data.device_ptr(stream).0 as *const c_void,
                     &beta as *const f32 as *const c_void,
                     desc.0,
-                    c_data.device_ptr_mut().0 as *mut c_void,
+                    c_data.device_ptr_mut(stream).0 as *mut c_void,
                 )
             })?;
             Ok(CudaStorage::F16(c_data))
@@ -364,13 +366,13 @@ fn op_tensor(
                     op_desc.0,
                     &alpha1 as *const f32 as *const c_void,
                     desc.0,
-                    a_data.device_ptr().0 as *const c_void,
+                    a_data.device_ptr(stream).0 as *const c_void,
                     &alpha2 as *const f32 as *const c_void,
                     desc.0,
-                    b_data.device_ptr().0 as *const c_void,
+                    b_data.device_ptr(stream).0 as *const c_void,
                     &beta as *const f32 as *const c_void,
                     desc.0,
-                    c_data.device_ptr_mut().0 as *mut c_void,
+                    c_data.device_ptr_mut(stream).0 as *mut c_void,
                 )
             })?;
             Ok(CudaStorage::BF16(c_data))
@@ -484,13 +486,13 @@ pub fn sqrt(
                     op_desc.0,
                     &alpha1 as *const f32 as *const c_void,
                     desc.0,
-                    x.device_ptr().0 as *const c_void,
+                    x.device_ptr(stream).0 as *const c_void,
                     &alpha2 as *const f32 as *const c_void,
                     desc.0,
-                    x.device_ptr().0 as *const c_void, // B = A (unused)
+                    x.device_ptr(stream).0 as *const c_void, // B = A (unused)
                     &beta as *const f32 as *const c_void,
                     desc.0,
-                    y.device_ptr_mut().0 as *mut c_void,
+                    y.device_ptr_mut(stream).0 as *mut c_void,
                 )
             })?;
             Ok(CudaStorage::F32(y))
@@ -504,13 +506,13 @@ pub fn sqrt(
                     op_desc.0,
                     &alpha1 as *const f32 as *const c_void,
                     desc.0,
-                    x.device_ptr().0 as *const c_void,
+                    x.device_ptr(stream).0 as *const c_void,
                     &alpha2 as *const f32 as *const c_void,
                     desc.0,
-                    x.device_ptr().0 as *const c_void,
+                    x.device_ptr(stream).0 as *const c_void,
                     &beta as *const f32 as *const c_void,
                     desc.0,
-                    y.device_ptr_mut().0 as *mut c_void,
+                    y.device_ptr_mut(stream).0 as *mut c_void,
                 )
             })?;
             Ok(CudaStorage::F16(y))
@@ -524,13 +526,13 @@ pub fn sqrt(
                     op_desc.0,
                     &alpha1 as *const f32 as *const c_void,
                     desc.0,
-                    x.device_ptr().0 as *const c_void,
+                    x.device_ptr(stream).0 as *const c_void,
                     &alpha2 as *const f32 as *const c_void,
                     desc.0,
-                    x.device_ptr().0 as *const c_void,
+                    x.device_ptr(stream).0 as *const c_void,
                     &beta as *const f32 as *const c_void,
                     desc.0,
-                    y.device_ptr_mut().0 as *mut c_void,
+                    y.device_ptr_mut(stream).0 as *mut c_void,
                 )
             })?;
             Ok(CudaStorage::BF16(y))
@@ -571,7 +573,7 @@ pub fn mul_scalar(
                 cudnn_sys::cudnnScaleTensor(
                     handle.raw(),
                     desc.0,
-                    out.device_ptr_mut().0 as *mut c_void,
+                    out.device_ptr_mut(stream).0 as *mut c_void,
                     &alpha as *const f32 as *const c_void,
                 )
             })?;
@@ -582,7 +584,7 @@ pub fn mul_scalar(
                 cudnn_sys::cudnnScaleTensor(
                     handle.raw(),
                     desc.0,
-                    out.device_ptr_mut().0 as *mut c_void,
+                    out.device_ptr_mut(stream).0 as *mut c_void,
                     &alpha as *const f32 as *const c_void,
                 )
             })?;
@@ -593,7 +595,7 @@ pub fn mul_scalar(
                 cudnn_sys::cudnnScaleTensor(
                     handle.raw(),
                     desc.0,
-                    out.device_ptr_mut().0 as *mut c_void,
+                    out.device_ptr_mut(stream).0 as *mut c_void,
                     &alpha as *const f32 as *const c_void,
                 )
             })?;

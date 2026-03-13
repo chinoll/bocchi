@@ -272,6 +272,7 @@ dependencies = [
 name = "bocchi-cli"
 version = "0.1.0"
 dependencies = [
+ "bocchi-backend-cuda",
  "bocchi-core",
  "bocchi-models",
  "clap",

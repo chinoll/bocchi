@@ -26,7 +26,7 @@ use cudarc::driver::CudaStream;
 use crate::memory::driver_err;
 use crate::storage::CudaStorage;
 
-fn cublas_err(e: cudarc::cublas::CublasError) -> BocchiError {
+fn cublas_err(e: cudarc::cublas::result::CublasError) -> BocchiError {
     BocchiError::BackendError(format!("cuBLAS: {e}"))
 }
 

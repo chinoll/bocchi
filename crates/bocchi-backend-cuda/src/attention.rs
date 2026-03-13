@@ -19,15 +19,16 @@ use std::sync::Arc;
 
 use bocchi_core::{AttnConfig, BocchiError, DType, Result, Shape};
 use cudarc::cublas::sys::cublasOperation_t;
-use cudarc::cublas::{CudaBlas, GemmConfig, StridedBatchedConfig};
+use cudarc::cublas::{CudaBlas, Gemm, GemmConfig, StridedBatchedConfig};
 use cudarc::cudnn::sys::{self as cudnn_sys, cudnnStatus_t};
 use cudarc::cudnn::{self, Cudnn, SoftmaxForward};
-use cudarc::driver::{CudaModule, CudaSlice, CudaStream, DevicePtr, LaunchConfig};
+use cudarc::driver::{CudaModule, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, LaunchConfig, PushKernelArg};
 
 use crate::memory::driver_err;
 use crate::storage::CudaStorage;
+use crate::CachedCudnnHandle;
 
-fn cublas_err(e: cudarc::cublas::CublasError) -> BocchiError {
+fn cublas_err(e: cudarc::cublas::result::CublasError) -> BocchiError {
     BocchiError::BackendError(format!("cuBLAS (attention): {e}"))
 }
 
@@ -57,6 +58,7 @@ fn cudnn_status_err(status: cudnn_sys::cudnnStatus_t, ctx: &str) -> BocchiError 
 /// **Output**: same shape convention as Q.
 #[allow(clippy::too_many_arguments)]
 pub fn attention(
+    cudnn_handle: &CachedCudnnHandle,
     module: &Arc<CudaModule>,
     blas: &Arc<CudaBlas>,
     stream: &Arc<CudaStream>,
@@ -72,7 +74,7 @@ pub fn attention(
 ) -> Result<CudaStorage> {
     // Try cuDNN fused MHA first (no mask support in cuDNN MHA path currently).
     if mask.is_none() && dtype == DType::F32 {
-        match attention_cudnn_mha(stream, q, q_shape, k, k_shape, v, v_shape, cfg) {
+        match attention_cudnn_mha(cudnn_handle, stream, q, q_shape, k, k_shape, v, v_shape, cfg) {
             Ok(out) => return Ok(out),
             Err(_) => {
                 // Fallback to cuBLAS + softmax path silently.
@@ -97,6 +99,7 @@ pub fn attention(
 /// with axes `[BATCH, BEAM, TIME, VECT]`.
 #[allow(clippy::too_many_arguments)]
 fn attention_cudnn_mha(
+    cudnn_handle: &CachedCudnnHandle,
     stream: &Arc<CudaStream>,
     q: &CudaStorage,
     q_shape: &Shape,
@@ -128,9 +131,7 @@ fn attention_cudnn_mha(
     let k_size = num_heads * head_dim;
     let v_size = num_heads * head_dim;
 
-    // Create cuDNN handle (per-call since Cudnn is !Send+!Sync)
-    let cudnn_handle = Cudnn::new(stream.clone()).map_err(cudnn_err)?;
-    let raw_handle = *cudnn_handle.handle();
+    let raw_handle = cudnn_handle.raw();
 
     unsafe {
         // --- Create Attention Descriptor ---
@@ -285,9 +286,9 @@ fn attention_cudnn_mha(
         // Our input is [B, H, S, D] — we need to reinterpret.
         // Since cuDNN expects [B, 1, S, H*D] which is the same memory layout
         // as [B, H, S, D] when viewed contiguously, this works directly.
-        let q_ptr = q.as_f32().device_ptr().0 as *const c_void;
-        let k_ptr = k.as_f32().device_ptr().0 as *const c_void;
-        let v_ptr = v.as_f32().device_ptr().0 as *const c_void;
+        let q_ptr = q.as_f32().device_ptr(stream).0 as *const c_void;
+        let k_ptr = k.as_f32().device_ptr(stream).0 as *const c_void;
+        let v_ptr = v.as_f32().device_ptr(stream).0 as *const c_void;
 
         let status = cudnn_sys::cudnnMultiHeadAttnForward(
             raw_handle,
@@ -295,8 +296,8 @@ fn attention_cudnn_mha(
             -1, // currIdx = -1 means process all time steps at once
             lo_win.as_ptr(),
             hi_win.as_ptr(),
-            dev_seq_q.device_ptr().0 as *const c_int,
-            dev_seq_k.device_ptr().0 as *const c_int,
+            dev_seq_q.device_ptr(stream).0 as *const c_int,
+            dev_seq_k.device_ptr(stream).0 as *const c_int,
             q_desc,
             q_ptr,
             ptr::null(), // residuals (no residual connection)
@@ -305,22 +306,22 @@ fn attention_cudnn_mha(
             v_desc,
             v_ptr,
             o_desc,
-            output.device_ptr_mut().0 as *mut c_void,
+            output.device_ptr_mut(stream).0 as *mut c_void,
             if weight_size > 0 { weight_size } else { 0 },
             if weight_size > 0 {
-                weights.device_ptr().0 as *const c_void
+                weights.device_ptr(stream).0 as *const c_void
             } else {
                 ptr::null()
             },
             if workspace_size > 0 { workspace_size } else { 0 },
             if workspace_size > 0 {
-                workspace.device_ptr_mut().0 as *mut c_void
+                workspace.device_ptr_mut(stream).0 as *mut c_void
             } else {
                 ptr::null_mut()
             },
             if reserve_size > 0 { reserve_size } else { 0 },
             if reserve_size > 0 {
-                reserve.device_ptr_mut().0 as *mut c_void
+                reserve.device_ptr_mut(stream).0 as *mut c_void
             } else {
                 ptr::null_mut()
             },
@@ -348,6 +349,13 @@ fn attention_cudnn_mha(
 /// Attention using cuBLAS batched gemm + cuDNN softmax.
 ///
 /// Used as fallback when cuDNN MHA is unavailable or when a mask is needed.
+///
+/// Input shapes can be:
+///   - 3-D `[B, S, num_heads * head_dim]` — will be reshaped to multi-head
+///   - 4-D `[B, H, S, D]` — used directly
+///
+/// The `AttnConfig::num_heads` and `AttnConfig::head_dim` fields drive
+/// the multi-head reshaping.
 #[allow(clippy::too_many_arguments)]
 fn attention_cublas_softmax(
     module: &Arc<CudaModule>,
@@ -372,11 +380,26 @@ fn attention_cublas_softmax(
     let q_dims = q_shape.dims();
     let k_dims = k_shape.dims();
 
-    // Support both 3-D [B*H, S, D] and 4-D [B, H, S, D]
-    let (bh, seq_q, head_dim) = if q_dims.len() == 4 {
-        (q_dims[0] * q_dims[1], q_dims[2], q_dims[3])
+    // Determine batch*heads, seq lengths, and head_dim.
+    //
+    // For 3-D inputs [B, S, num_heads * head_dim]:
+    //   - Use cfg.num_heads and cfg.head_dim to split the last dimension
+    //   - Reshape to [B * num_heads, S, head_dim] for batched gemm
+    //
+    // For 4-D inputs [B, H, S, D]:
+    //   - Already multi-head, flatten batch*heads for gemm
+    let (bh, seq_q, head_dim, need_reshape) = if q_dims.len() == 4 {
+        (q_dims[0] * q_dims[1], q_dims[2], q_dims[3], false)
     } else if q_dims.len() == 3 {
-        (q_dims[0], q_dims[1], q_dims[2])
+        if cfg.num_heads > 1 {
+            // Multi-head: [B, S, H*D] -> [B*H, S, D]
+            let batch = q_dims[0];
+            let hd = cfg.head_dim;
+            (batch * cfg.num_heads, q_dims[1], hd, true)
+        } else {
+            // Single-head: use as-is
+            (q_dims[0], q_dims[1], q_dims[2], false)
+        }
     } else {
         return Err(BocchiError::InvalidShape(
             "attention: Q must be 3-D or 4-D".into(),
@@ -394,6 +417,37 @@ fn attention_cublas_softmax(
     };
 
     let scale = cfg.scale.unwrap_or(1.0 / (head_dim as f32).sqrt());
+
+    // For multi-head 3-D inputs, we need to transpose from
+    // [B, S, H*D] to [B, H, S, D] then flatten to [B*H, S, D].
+    //
+    // Memory layout of [B, S, H*D] is: for each batch, for each seq pos,
+    // all heads' dims are interleaved as [h0_d0, h0_d1, ..., h1_d0, h1_d1, ...].
+    //
+    // We need [B*H, S, D] layout: for each batch*head combo, for each seq pos,
+    // just that head's D dims.
+    //
+    // This requires a physical transpose kernel.
+    let (q_data_owned, k_data_owned, v_data_owned);
+    let (q_ptr, k_ptr, v_ptr): (&CudaSlice<f32>, &CudaSlice<f32>, &CudaSlice<f32>);
+
+    if need_reshape {
+        // Reshape [B, S, H*D] -> [B*H, S, D] via a custom transpose
+        q_data_owned = reshape_bshd_to_bhsd(stream, module, q.as_f32(), q_dims[0], seq_q, cfg.num_heads, head_dim)?;
+        k_data_owned = reshape_bshd_to_bhsd(stream, module, k.as_f32(), k_dims[0], seq_k, cfg.num_heads, head_dim)?;
+        v_data_owned = reshape_bshd_to_bhsd(stream, module, v.as_f32(), k_dims[0], seq_k, cfg.num_heads, head_dim)?;
+        q_ptr = &q_data_owned;
+        k_ptr = &k_data_owned;
+        v_ptr = &v_data_owned;
+    } else {
+        // Borrow the existing data directly
+        q_data_owned = stream.alloc_zeros::<f32>(1).map_err(driver_err)?; // dummy, unused
+        k_data_owned = stream.alloc_zeros::<f32>(1).map_err(driver_err)?;
+        v_data_owned = stream.alloc_zeros::<f32>(1).map_err(driver_err)?;
+        q_ptr = q.as_f32();
+        k_ptr = k.as_f32();
+        v_ptr = v.as_f32();
+    };
 
     // -----------------------------------------------------------------------
     // Step 1: scores = Q * K^T / sqrt(d_k)  -->  [bh, seq_q, seq_k]
@@ -433,11 +487,8 @@ fn attention_cublas_softmax(
             stride_c: stride_scores,
         };
 
-        let k_data = k.as_f32();
-        let q_data = q.as_f32();
-
         unsafe {
-            blas.gemm_strided_batched(scores_cfg, k_data, q_data, &mut scores)
+            blas.gemm_strided_batched(scores_cfg, k_ptr, q_ptr, &mut scores)
                 .map_err(cublas_err)?;
         }
     }
@@ -570,12 +621,104 @@ fn attention_cublas_softmax(
         stride_c: stride_out,
     };
 
-    let v_data = v.as_f32();
-
     unsafe {
-        blas.gemm_strided_batched(out_cfg, v_data, &attn_weights, &mut output)
+        blas.gemm_strided_batched(out_cfg, v_ptr, &attn_weights, &mut output)
             .map_err(cublas_err)?;
     }
 
-    Ok(CudaStorage::F32(output))
+    // If we reshaped to multi-head, reshape output back:
+    // [B*H, S_q, D] -> [B, S_q, H*D]
+    if need_reshape {
+        let batch = q_dims[0];
+        let final_output = reshape_bhsd_to_bshd(stream, module, &output, batch, seq_q, cfg.num_heads, head_dim)?;
+        Ok(CudaStorage::F32(final_output))
+    } else {
+        Ok(CudaStorage::F32(output))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-head reshape helpers
+// ---------------------------------------------------------------------------
+
+/// Reshape [B, S, H*D] to [B*H, S, D] (transpose heads to batch dimension).
+///
+/// Input memory layout (row-major):
+///   `input[b][s][h*D + d]` — for batch b, seq pos s, head h, dim d
+///
+/// Output memory layout:
+///   `output[(b*H + h)][s][d]` — head h of batch b at seq pos s, dim d
+fn reshape_bshd_to_bhsd(
+    stream: &Arc<CudaStream>,
+    module: &Arc<CudaModule>,
+    input: &CudaSlice<f32>,
+    batch: usize,
+    seq_len: usize,
+    num_heads: usize,
+    head_dim: usize,
+) -> Result<CudaSlice<f32>> {
+    let total = batch * num_heads * seq_len * head_dim;
+    let mut output = stream.alloc_zeros::<f32>(total).map_err(driver_err)?;
+
+    let func = module.load_function("reshape_bshd_to_bhsd_f32").map_err(driver_err)?;
+    let n = total as u32;
+    let launch_cfg = LaunchConfig {
+        grid_dim: ((n + 255) / 256, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+
+    unsafe {
+        stream
+            .launch_builder(&func)
+            .arg(input)
+            .arg(&mut output)
+            .arg(&(batch as u32))
+            .arg(&(seq_len as u32))
+            .arg(&(num_heads as u32))
+            .arg(&(head_dim as u32))
+            .arg(&n)
+            .launch(launch_cfg)
+            .map_err(driver_err)?;
+    }
+
+    Ok(output)
+}
+
+/// Reshape [B*H, S, D] back to [B, S, H*D].
+fn reshape_bhsd_to_bshd(
+    stream: &Arc<CudaStream>,
+    module: &Arc<CudaModule>,
+    input: &CudaSlice<f32>,
+    batch: usize,
+    seq_len: usize,
+    num_heads: usize,
+    head_dim: usize,
+) -> Result<CudaSlice<f32>> {
+    let total = batch * num_heads * seq_len * head_dim;
+    let mut output = stream.alloc_zeros::<f32>(total).map_err(driver_err)?;
+
+    let func = module.load_function("reshape_bhsd_to_bshd_f32").map_err(driver_err)?;
+    let n = total as u32;
+    let launch_cfg = LaunchConfig {
+        grid_dim: ((n + 255) / 256, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+
+    unsafe {
+        stream
+            .launch_builder(&func)
+            .arg(input)
+            .arg(&mut output)
+            .arg(&(batch as u32))
+            .arg(&(seq_len as u32))
+            .arg(&(num_heads as u32))
+            .arg(&(head_dim as u32))
+            .arg(&n)
+            .launch(launch_cfg)
+            .map_err(driver_err)?;
+    }
+
+    Ok(output)
 }

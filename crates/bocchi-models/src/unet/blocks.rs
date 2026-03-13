@@ -157,13 +157,15 @@ impl<B: Backend> FeedForward<B> {
         let half_shape = Shape::new(half_dims);
 
         let mut iter = chunk_storages.into_iter();
-        let gate = Tensor::from_storage(
+        // PyTorch GEGLU: hidden_states, gate = proj(x).chunk(2, dim=-1)
+        // First chunk is value (hidden_states), second chunk is gate.
+        let value = Tensor::from_storage(
             iter.next().unwrap(),
             half_shape.clone(),
             h.dtype(),
             h.backend(),
         );
-        let value = Tensor::from_storage(
+        let gate = Tensor::from_storage(
             iter.next().unwrap(),
             half_shape,
             h.dtype(),
@@ -300,7 +302,6 @@ impl<B: Backend> CrossAttention<B> {
         let q = self.q_proj.forward(q_input)?;
         let k = self.k_proj.forward(kv_input)?;
         let v = self.v_proj.forward(kv_input)?;
-
         let cfg = AttnConfig {
             num_heads: self.num_heads,
             head_dim: self.head_dim,
@@ -425,7 +426,8 @@ impl<B: Backend> Transformer2DModel<B> {
         let h = h.reshape(Shape::new(vec![batch, channels, height, width]))?;
 
         // Residual connection
-        &h + &residual
+        let out = (&h + &residual)?;
+        Ok(out)
     }
 }
 
@@ -570,7 +572,7 @@ impl<B: Backend> CrossAttnDownBlock<B> {
         let mut h = x.clone();
         let mut residuals = Vec::new();
 
-        for (resnet, attn) in self.resnets.iter().zip(self.attentions.iter()) {
+        for (i, (resnet, attn)) in self.resnets.iter().zip(self.attentions.iter()).enumerate() {
             h = resnet.forward(&h, temb)?;
             h = attn.forward(&h, context)?;
             residuals.push(h.clone());
