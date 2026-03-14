@@ -84,6 +84,8 @@ pub fn attention(
     // reshape to 4D before calling.
     if mask.is_none() {
         let q_dims = q_shape.dims();
+        // Only reshape for multi-head attention. Single-head (VAE, head_dim=512)
+        // is faster via cuBLAS+softmax than flash attention.
         let is_3d = q_dims.len() == 3 && cfg.num_heads > 1;
 
         let (q4, q4_shape, k4, k4_shape, v4, v4_shape);
