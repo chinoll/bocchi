@@ -10,11 +10,15 @@
 //! All operations use the cached `CachedCudnnHandle` from `CudaBackend` to
 //! avoid the ~100-500us cost of creating a cuDNN handle per call.
 //!
+//! Flat tensor descriptors `[1,1,1,N]` are cached by `(N, dtype)` to avoid
+//! repeated creation/destruction across the many elementwise ops per step.
+//!
 //! cuDNN alpha/beta scaling factors are always f32, even for f16/bf16 data.
 //! See: <https://docs.nvidia.com/deeplearning/cudnn/developer-guide/index.html#scaling-parameters>
 
+use std::collections::HashMap;
 use std::os::raw::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use bocchi_core::{BocchiError, DType, Result, Shape};
 use cudarc::cudnn::sys as cudnn_sys;
@@ -41,40 +45,93 @@ fn check(status: cudnn_sys::cudnnStatus_t) -> Result<()> {
     }
 }
 
-/// RAII wrapper for `cudnnTensorDescriptor_t`.
-struct TensorDesc(cudnn_sys::cudnnTensorDescriptor_t);
-
-impl TensorDesc {
-    /// Create a flat tensor descriptor with shape `[1, 1, 1, n]` in NCHW format.
-    fn new(dtype: DType, n: usize) -> Result<Self> {
-        let mut desc: cudnn_sys::cudnnTensorDescriptor_t = std::ptr::null_mut();
-        check(unsafe { cudnn_sys::cudnnCreateTensorDescriptor(&mut desc) })?;
-
-        let data_type = dtype_to_cudnn(dtype)?;
-
-        let status = unsafe {
-            cudnn_sys::cudnnSetTensor4dDescriptor(
-                desc,
-                cudnn_sys::cudnnTensorFormat_t::CUDNN_TENSOR_NCHW,
-                data_type,
-                1,
-                1,
-                1,
-                n as i32,
-            )
-        };
-        if status != cudnn_sys::cudnnStatus_t::CUDNN_STATUS_SUCCESS {
-            unsafe {
-                cudnn_sys::cudnnDestroyTensorDescriptor(desc);
-            }
-            return Err(BocchiError::BackendError(format!(
-                "cudnnSetTensor4dDescriptor failed: {status:?}"
-            )));
-        }
-
-        Ok(Self(desc))
+/// Map `DType` to an integer for use as a hash key.
+fn dtype_to_int(dtype: DType) -> i32 {
+    match dtype {
+        DType::F32 => 0,
+        DType::F16 => 1,
+        DType::BF16 => 2,
+        _ => -1,
     }
 }
+
+// ---------------------------------------------------------------------------
+// Cached flat tensor descriptor [1,1,1,N]
+// ---------------------------------------------------------------------------
+
+/// A cached cuDNN tensor descriptor. Destroyed on drop (process exit).
+struct TensorDescCached {
+    desc: cudnn_sys::cudnnTensorDescriptor_t,
+}
+
+impl Drop for TensorDescCached {
+    fn drop(&mut self) {
+        if !self.desc.is_null() {
+            unsafe {
+                cudnn_sys::cudnnDestroyTensorDescriptor(self.desc);
+            }
+        }
+    }
+}
+
+unsafe impl Send for TensorDescCached {}
+unsafe impl Sync for TensorDescCached {}
+
+lazy_static::lazy_static! {
+    /// Cache of flat `[1,1,1,N]` tensor descriptors keyed by `(num_elements, dtype_int)`.
+    static ref TENSOR_DESC_CACHE: Mutex<HashMap<(usize, i32), Arc<TensorDescCached>>> =
+        Mutex::new(HashMap::new());
+}
+
+/// Get or create a cached flat tensor descriptor with shape `[1, 1, 1, n]`.
+fn get_flat_desc(dtype: DType, n: usize) -> Result<Arc<TensorDescCached>> {
+    let key = (n, dtype_to_int(dtype));
+
+    // Fast path
+    {
+        let cache = TENSOR_DESC_CACHE.lock().unwrap();
+        if let Some(cached) = cache.get(&key) {
+            return Ok(Arc::clone(cached));
+        }
+    }
+
+    // Slow path: create descriptor
+    let data_type = dtype_to_cudnn(dtype)?;
+    let mut desc: cudnn_sys::cudnnTensorDescriptor_t = std::ptr::null_mut();
+    check(unsafe { cudnn_sys::cudnnCreateTensorDescriptor(&mut desc) })?;
+
+    let status = unsafe {
+        cudnn_sys::cudnnSetTensor4dDescriptor(
+            desc,
+            cudnn_sys::cudnnTensorFormat_t::CUDNN_TENSOR_NCHW,
+            data_type,
+            1,
+            1,
+            1,
+            n as i32,
+        )
+    };
+    if status != cudnn_sys::cudnnStatus_t::CUDNN_STATUS_SUCCESS {
+        unsafe {
+            cudnn_sys::cudnnDestroyTensorDescriptor(desc);
+        }
+        return Err(BocchiError::BackendError(format!(
+            "cudnnSetTensor4dDescriptor failed: {status:?}"
+        )));
+    }
+
+    let cached = Arc::new(TensorDescCached { desc });
+
+    {
+        let mut cache = TENSOR_DESC_CACHE.lock().unwrap();
+        cache.insert(key, Arc::clone(&cached));
+    }
+
+    Ok(cached)
+}
+
+/// RAII wrapper for `cudnnTensorDescriptor_t` (non-cached, for one-off shapes).
+struct TensorDesc(cudnn_sys::cudnnTensorDescriptor_t);
 
 impl Drop for TensorDesc {
     fn drop(&mut self) {
@@ -187,8 +244,7 @@ fn activation(
     mode: cudnn_sys::cudnnActivationMode_t,
 ) -> Result<CudaStorage> {
     let n = shape.num_elements();
-    let x_desc = TensorDesc::new(dtype, n)?;
-    let y_desc = TensorDesc::new(dtype, n)?;
+    let desc = get_flat_desc(dtype, n)?;
     let act_desc = ActDesc::new(mode, 0.0)?;
 
     let alpha: f32 = 1.0;
@@ -203,10 +259,10 @@ fn activation(
                     handle.raw(),
                     act_desc.0,
                     &alpha as *const f32 as *const c_void,
-                    x_desc.0,
+                    desc.desc,
                     x.device_ptr(stream).0 as *const c_void,
                     &beta as *const f32 as *const c_void,
-                    y_desc.0,
+                    desc.desc,
                     y.device_ptr_mut(stream).0 as *mut c_void,
                 )
             })?;
@@ -220,10 +276,10 @@ fn activation(
                     handle.raw(),
                     act_desc.0,
                     &alpha as *const f32 as *const c_void,
-                    x_desc.0,
+                    desc.desc,
                     x.device_ptr(stream).0 as *const c_void,
                     &beta as *const f32 as *const c_void,
-                    y_desc.0,
+                    desc.desc,
                     y.device_ptr_mut(stream).0 as *mut c_void,
                 )
             })?;
@@ -237,10 +293,10 @@ fn activation(
                     handle.raw(),
                     act_desc.0,
                     &alpha as *const f32 as *const c_void,
-                    x_desc.0,
+                    desc.desc,
                     x.device_ptr(stream).0 as *const c_void,
                     &beta as *const f32 as *const c_void,
-                    y_desc.0,
+                    desc.desc,
                     y.device_ptr_mut(stream).0 as *mut c_void,
                 )
             })?;
@@ -308,7 +364,7 @@ fn op_tensor(
     alpha2: f32,
 ) -> Result<CudaStorage> {
     let n = shape.num_elements();
-    let desc = TensorDesc::new(dtype, n)?;
+    let desc = get_flat_desc(dtype, n)?;
     let op_desc = OpTensorDesc::new(op)?;
 
     let beta: f32 = 0.0;
@@ -323,13 +379,13 @@ fn op_tensor(
                     handle.raw(),
                     op_desc.0,
                     &alpha1 as *const f32 as *const c_void,
-                    desc.0,
+                    desc.desc,
                     a_data.device_ptr(stream).0 as *const c_void,
                     &alpha2 as *const f32 as *const c_void,
-                    desc.0,
+                    desc.desc,
                     b_data.device_ptr(stream).0 as *const c_void,
                     &beta as *const f32 as *const c_void,
-                    desc.0,
+                    desc.desc,
                     c_data.device_ptr_mut(stream).0 as *mut c_void,
                 )
             })?;
@@ -344,13 +400,13 @@ fn op_tensor(
                     handle.raw(),
                     op_desc.0,
                     &alpha1 as *const f32 as *const c_void,
-                    desc.0,
+                    desc.desc,
                     a_data.device_ptr(stream).0 as *const c_void,
                     &alpha2 as *const f32 as *const c_void,
-                    desc.0,
+                    desc.desc,
                     b_data.device_ptr(stream).0 as *const c_void,
                     &beta as *const f32 as *const c_void,
-                    desc.0,
+                    desc.desc,
                     c_data.device_ptr_mut(stream).0 as *mut c_void,
                 )
             })?;
@@ -365,13 +421,13 @@ fn op_tensor(
                     handle.raw(),
                     op_desc.0,
                     &alpha1 as *const f32 as *const c_void,
-                    desc.0,
+                    desc.desc,
                     a_data.device_ptr(stream).0 as *const c_void,
                     &alpha2 as *const f32 as *const c_void,
-                    desc.0,
+                    desc.desc,
                     b_data.device_ptr(stream).0 as *const c_void,
                     &beta as *const f32 as *const c_void,
-                    desc.0,
+                    desc.desc,
                     c_data.device_ptr_mut(stream).0 as *mut c_void,
                 )
             })?;
@@ -469,7 +525,7 @@ pub fn sqrt(
     dtype: DType,
 ) -> Result<CudaStorage> {
     let n = shape.num_elements();
-    let desc = TensorDesc::new(dtype, n)?;
+    let desc = get_flat_desc(dtype, n)?;
     let op_desc = OpTensorDesc::new(cudnn_sys::cudnnOpTensorOp_t::CUDNN_OP_TENSOR_SQRT)?;
 
     let alpha1: f32 = 1.0;
@@ -485,13 +541,13 @@ pub fn sqrt(
                     handle.raw(),
                     op_desc.0,
                     &alpha1 as *const f32 as *const c_void,
-                    desc.0,
+                    desc.desc,
                     x.device_ptr(stream).0 as *const c_void,
                     &alpha2 as *const f32 as *const c_void,
-                    desc.0,
+                    desc.desc,
                     x.device_ptr(stream).0 as *const c_void, // B = A (unused)
                     &beta as *const f32 as *const c_void,
-                    desc.0,
+                    desc.desc,
                     y.device_ptr_mut(stream).0 as *mut c_void,
                 )
             })?;
@@ -505,13 +561,13 @@ pub fn sqrt(
                     handle.raw(),
                     op_desc.0,
                     &alpha1 as *const f32 as *const c_void,
-                    desc.0,
+                    desc.desc,
                     x.device_ptr(stream).0 as *const c_void,
                     &alpha2 as *const f32 as *const c_void,
-                    desc.0,
+                    desc.desc,
                     x.device_ptr(stream).0 as *const c_void,
                     &beta as *const f32 as *const c_void,
-                    desc.0,
+                    desc.desc,
                     y.device_ptr_mut(stream).0 as *mut c_void,
                 )
             })?;
@@ -525,13 +581,13 @@ pub fn sqrt(
                     handle.raw(),
                     op_desc.0,
                     &alpha1 as *const f32 as *const c_void,
-                    desc.0,
+                    desc.desc,
                     x.device_ptr(stream).0 as *const c_void,
                     &alpha2 as *const f32 as *const c_void,
-                    desc.0,
+                    desc.desc,
                     x.device_ptr(stream).0 as *const c_void,
                     &beta as *const f32 as *const c_void,
-                    desc.0,
+                    desc.desc,
                     y.device_ptr_mut(stream).0 as *mut c_void,
                 )
             })?;
@@ -560,7 +616,7 @@ pub fn mul_scalar(
     dtype: DType,
 ) -> Result<CudaStorage> {
     let n = shape.num_elements();
-    let desc = TensorDesc::new(dtype, n)?;
+    let desc = get_flat_desc(dtype, n)?;
     let alpha = scalar as f32;
 
     // Clone input because ScaleTensor is in-place.
@@ -572,7 +628,7 @@ pub fn mul_scalar(
             check(unsafe {
                 cudnn_sys::cudnnScaleTensor(
                     handle.raw(),
-                    desc.0,
+                    desc.desc,
                     out.device_ptr_mut(stream).0 as *mut c_void,
                     &alpha as *const f32 as *const c_void,
                 )
@@ -583,7 +639,7 @@ pub fn mul_scalar(
             check(unsafe {
                 cudnn_sys::cudnnScaleTensor(
                     handle.raw(),
-                    desc.0,
+                    desc.desc,
                     out.device_ptr_mut(stream).0 as *mut c_void,
                     &alpha as *const f32 as *const c_void,
                 )
@@ -594,7 +650,7 @@ pub fn mul_scalar(
             check(unsafe {
                 cudnn_sys::cudnnScaleTensor(
                     handle.raw(),
-                    desc.0,
+                    desc.desc,
                     out.device_ptr_mut(stream).0 as *mut c_void,
                     &alpha as *const f32 as *const c_void,
                 )
