@@ -12,6 +12,12 @@
 //!
 //! Input layout (already reshaped by caller):
 //!   Q, K, V: [batch, num_heads, seq_len, head_dim] or [batch*num_heads, seq_len, head_dim]
+//!
+//! bf16/f16 support: inputs are cast to f32 via host round-trip, attention is
+//! computed in f32 (scores and softmax are always f32), and the output is cast
+//! back to the original dtype. This avoids needing mixed-precision cuBLAS raw
+//! API or dtype-templated reshape kernels. The cast overhead is negligible for
+//! typical SD1.5 attention sizes (seq <= 4096, hidden <= 1280).
 
 use std::os::raw::{c_int, c_uint, c_void};
 use std::ptr;
@@ -21,7 +27,6 @@ use bocchi_core::{AttnConfig, BocchiError, DType, Result, Shape};
 use cudarc::cublas::sys::cublasOperation_t;
 use cudarc::cublas::{CudaBlas, Gemm, GemmConfig, StridedBatchedConfig};
 use cudarc::cudnn::sys::{self as cudnn_sys, cudnnStatus_t};
-use cudarc::cudnn::{self, Cudnn, SoftmaxForward};
 use cudarc::driver::{CudaModule, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, LaunchConfig, PushKernelArg};
 
 use crate::memory::driver_err;
@@ -30,10 +35,6 @@ use crate::CachedCudnnHandle;
 
 fn cublas_err(e: cudarc::cublas::result::CublasError) -> BocchiError {
     BocchiError::BackendError(format!("cuBLAS (attention): {e}"))
-}
-
-fn cudnn_err(e: cudnn::CudnnError) -> BocchiError {
-    BocchiError::BackendError(format!("cuDNN (attention): {e}"))
 }
 
 fn cudnn_status_err(status: cudnn_sys::cudnnStatus_t, ctx: &str) -> BocchiError {
@@ -55,7 +56,7 @@ fn cudnn_status_err(status: cudnn_sys::cudnnStatus_t, ctx: &str) -> BocchiError 
 ///   - V: `[B, num_heads, seq_k, head_dim]`
 ///   - mask (optional): broadcastable to `[B, num_heads, seq_q, seq_k]`
 ///
-/// **Output**: same shape convention as Q.
+/// **Output**: same shape convention as Q, in the same dtype as input.
 #[allow(clippy::too_many_arguments)]
 pub fn attention(
     cudnn_handle: &CachedCudnnHandle,
@@ -73,6 +74,7 @@ pub fn attention(
     dtype: DType,
 ) -> Result<CudaStorage> {
     // Try cuDNN fused MHA first (no mask support in cuDNN MHA path currently).
+    // The fused path only supports f32 data for now.
     if mask.is_none() && dtype == DType::F32 {
         match attention_cudnn_mha(cudnn_handle, stream, q, q_shape, k, k_shape, v, v_shape, cfg) {
             Ok(out) => return Ok(out),
@@ -82,7 +84,7 @@ pub fn attention(
         }
     }
 
-    attention_cublas_softmax(module, blas, stream, q, q_shape, k, k_shape, v, v_shape, mask, cfg, dtype)
+    attention_cublas_softmax(cudnn_handle, module, blas, stream, q, q_shape, k, k_shape, v, v_shape, mask, cfg, dtype)
 }
 
 // ---------------------------------------------------------------------------
@@ -92,7 +94,7 @@ pub fn attention(
 /// Fused multi-head attention via `cudnnMultiHeadAttnForward`.
 ///
 /// Uses the cuDNN MHA API with projection sizes = 0, meaning Q/K/V are
-/// already projected by the caller. cuDNN handles the softmax(Q*K^T/√d)*V
+/// already projected by the caller. cuDNN handles the softmax(Q*K^T/sqrt(d))*V
 /// computation internally with optimized kernels.
 ///
 /// cuDNN SeqData layout: `[batch, beam=1, seq_len, num_heads * head_dim]`
@@ -354,10 +356,15 @@ fn attention_cudnn_mha(
 ///   - 3-D `[B, S, num_heads * head_dim]` — will be reshaped to multi-head
 ///   - 4-D `[B, H, S, D]` — used directly
 ///
+/// For bf16/f16 inputs, Q/K/V are cast to f32 before computation and the
+/// output is cast back to the original dtype. Scores and softmax are always
+/// computed in f32 for numerical stability.
+///
 /// The `AttnConfig::num_heads` and `AttnConfig::head_dim` fields drive
 /// the multi-head reshaping.
 #[allow(clippy::too_many_arguments)]
 fn attention_cublas_softmax(
+    cudnn_handle: &CachedCudnnHandle,
     module: &Arc<CudaModule>,
     blas: &Arc<CudaBlas>,
     stream: &Arc<CudaStream>,
@@ -366,15 +373,27 @@ fn attention_cublas_softmax(
     k: &CudaStorage,
     k_shape: &Shape,
     v: &CudaStorage,
-    v_shape: &Shape,
+    _v_shape: &Shape,
     mask: Option<&CudaStorage>,
     cfg: &AttnConfig,
     dtype: DType,
 ) -> Result<CudaStorage> {
+    // For bf16/f16 inputs, cast to f32 and run attention in f32.
+    // The cast uses a host round-trip which is acceptable for typical
+    // attention sizes (seq <= 4096, hidden <= 1280).
+    let (q_f32, k_f32, v_f32);
+    let (q_work, k_work, v_work): (&CudaStorage, &CudaStorage, &CudaStorage);
     if dtype != DType::F32 {
-        return Err(BocchiError::BackendError(format!(
-            "attention: only f32 supported, got {dtype}"
-        )));
+        q_f32 = crate::memory::cast(stream, q, dtype, DType::F32)?;
+        k_f32 = crate::memory::cast(stream, k, dtype, DType::F32)?;
+        v_f32 = crate::memory::cast(stream, v, dtype, DType::F32)?;
+        q_work = &q_f32;
+        k_work = &k_f32;
+        v_work = &v_f32;
+    } else {
+        q_work = q;
+        k_work = k;
+        v_work = v;
     }
 
     let q_dims = q_shape.dims();
@@ -428,25 +447,25 @@ fn attention_cublas_softmax(
     // just that head's D dims.
     //
     // This requires a physical transpose kernel.
-    let (q_data_owned, k_data_owned, v_data_owned);
-    let (q_ptr, k_ptr, v_ptr): (&CudaSlice<f32>, &CudaSlice<f32>, &CudaSlice<f32>);
+    // All work tensors are f32 at this point (cast above if needed).
+    let q_ptr: &CudaSlice<f32>;
+    let k_ptr: &CudaSlice<f32>;
+    let v_ptr: &CudaSlice<f32>;
 
+    let (q_reshaped, k_reshaped, v_reshaped);
     if need_reshape {
         // Reshape [B, S, H*D] -> [B*H, S, D] via a custom transpose
-        q_data_owned = reshape_bshd_to_bhsd(stream, module, q.as_f32(), q_dims[0], seq_q, cfg.num_heads, head_dim)?;
-        k_data_owned = reshape_bshd_to_bhsd(stream, module, k.as_f32(), k_dims[0], seq_k, cfg.num_heads, head_dim)?;
-        v_data_owned = reshape_bshd_to_bhsd(stream, module, v.as_f32(), k_dims[0], seq_k, cfg.num_heads, head_dim)?;
-        q_ptr = &q_data_owned;
-        k_ptr = &k_data_owned;
-        v_ptr = &v_data_owned;
+        q_reshaped = reshape_bshd_to_bhsd(stream, module, q_work.as_f32(), q_dims[0], seq_q, cfg.num_heads, head_dim)?;
+        k_reshaped = reshape_bshd_to_bhsd(stream, module, k_work.as_f32(), k_dims[0], seq_k, cfg.num_heads, head_dim)?;
+        v_reshaped = reshape_bshd_to_bhsd(stream, module, v_work.as_f32(), k_dims[0], seq_k, cfg.num_heads, head_dim)?;
+        q_ptr = &q_reshaped;
+        k_ptr = &k_reshaped;
+        v_ptr = &v_reshaped;
     } else {
-        // Borrow the existing data directly
-        q_data_owned = stream.alloc_zeros::<f32>(1).map_err(driver_err)?; // dummy, unused
-        k_data_owned = stream.alloc_zeros::<f32>(1).map_err(driver_err)?;
-        v_data_owned = stream.alloc_zeros::<f32>(1).map_err(driver_err)?;
-        q_ptr = q.as_f32();
-        k_ptr = k.as_f32();
-        v_ptr = v.as_f32();
+        // Borrow the f32 data directly — no dummy allocations needed
+        q_ptr = q_work.as_f32();
+        k_ptr = k_work.as_f32();
+        v_ptr = v_work.as_f32();
     };
 
     // -----------------------------------------------------------------------
@@ -546,50 +565,62 @@ fn attention_cublas_softmax(
     }
 
     // -----------------------------------------------------------------------
-    // Step 4: Softmax via cuDNN
+    // Step 4: Softmax via cuDNN (raw API using cached handle)
     // -----------------------------------------------------------------------
     let mut attn_weights = stream
         .alloc_zeros::<f32>(scores_elems)
         .map_err(driver_err)?;
 
     {
-        let cudnn_handle = Cudnn::new(stream.clone()).map_err(cudnn_err)?;
-        let n_softmax = (bh * seq_q) as i32;
-        let c_softmax = seq_k as i32;
-
-        let x_desc = cudnn_handle
-            .create_4d_tensor::<f32>(
-                cudnn::sys::cudnnTensorFormat_t::CUDNN_TENSOR_NCHW,
-                [n_softmax, c_softmax, 1, 1],
-            )
-            .map_err(cudnn_err)?;
-        let y_desc = cudnn_handle
-            .create_4d_tensor::<f32>(
-                cudnn::sys::cudnnTensorFormat_t::CUDNN_TENSOR_NCHW,
-                [n_softmax, c_softmax, 1, 1],
-            )
-            .map_err(cudnn_err)?;
-
-        let softmax = cudnn_handle
-            .create_softmax::<f32>(
-                cudnn::sys::cudnnSoftmaxMode_t::CUDNN_SOFTMAX_MODE_INSTANCE,
-            )
-            .map_err(cudnn_err)?;
-
-        let sf = SoftmaxForward {
-            softmax: &softmax,
-            x: &x_desc,
-            y: &y_desc,
-        };
+        // Use raw cudnnSoftmaxForward with the cached handle to avoid the
+        // 100-500us overhead of creating a new Cudnn handle per call.
+        //
+        // Descriptor: [bh*seq_q, seq_k, 1, 1] with NCHW format.
+        // Mode CHANNEL applies softmax over the C dimension (seq_k).
+        let n_softmax = (bh * seq_q) as c_int;
+        let c_softmax = seq_k as c_int;
 
         unsafe {
-            sf.launch(
-                (1.0f32, 0.0f32),
-                cudnn::sys::cudnnSoftmaxAlgorithm_t::CUDNN_SOFTMAX_ACCURATE,
-                &scores,
-                &mut attn_weights,
-            )
-            .map_err(cudnn_err)?;
+            let mut x_desc: cudnn_sys::cudnnTensorDescriptor_t = ptr::null_mut();
+            let status = cudnn_sys::cudnnCreateTensorDescriptor(&mut x_desc);
+            if status != cudnn_sys::cudnnStatus_t::CUDNN_STATUS_SUCCESS {
+                return Err(cudnn_status_err(status, "softmax create tensor desc"));
+            }
+
+            let status = cudnn_sys::cudnnSetTensor4dDescriptor(
+                x_desc,
+                cudnn_sys::cudnnTensorFormat_t::CUDNN_TENSOR_NCHW,
+                cudnn_sys::cudnnDataType_t::CUDNN_DATA_FLOAT,
+                n_softmax,
+                c_softmax,
+                1,
+                1,
+            );
+            if status != cudnn_sys::cudnnStatus_t::CUDNN_STATUS_SUCCESS {
+                cudnn_sys::cudnnDestroyTensorDescriptor(x_desc);
+                return Err(cudnn_status_err(status, "softmax set tensor desc"));
+            }
+
+            let alpha: f32 = 1.0;
+            let beta: f32 = 0.0;
+
+            let status = cudnn_sys::cudnnSoftmaxForward(
+                cudnn_handle.raw(),
+                cudnn_sys::cudnnSoftmaxAlgorithm_t::CUDNN_SOFTMAX_ACCURATE,
+                cudnn_sys::cudnnSoftmaxMode_t::CUDNN_SOFTMAX_MODE_CHANNEL,
+                &alpha as *const f32 as *const c_void,
+                x_desc,
+                scores.device_ptr(stream).0 as *const c_void,
+                &beta as *const f32 as *const c_void,
+                x_desc, // output same shape as input
+                attn_weights.device_ptr_mut(stream).0 as *mut c_void,
+            );
+
+            cudnn_sys::cudnnDestroyTensorDescriptor(x_desc);
+
+            if status != cudnn_sys::cudnnStatus_t::CUDNN_STATUS_SUCCESS {
+                return Err(cudnn_status_err(status, "softmax forward"));
+            }
         }
     }
 
@@ -628,12 +659,19 @@ fn attention_cublas_softmax(
 
     // If we reshaped to multi-head, reshape output back:
     // [B*H, S_q, D] -> [B, S_q, H*D]
-    if need_reshape {
+    let f32_result = if need_reshape {
         let batch = q_dims[0];
         let final_output = reshape_bhsd_to_bshd(stream, module, &output, batch, seq_q, cfg.num_heads, head_dim)?;
-        Ok(CudaStorage::F32(final_output))
+        CudaStorage::F32(final_output)
     } else {
-        Ok(CudaStorage::F32(output))
+        CudaStorage::F32(output)
+    };
+
+    // Cast back to original dtype if input was bf16/f16
+    if dtype != DType::F32 {
+        crate::memory::cast(stream, &f32_result, DType::F32, dtype)
+    } else {
+        Ok(f32_result)
     }
 }
 
