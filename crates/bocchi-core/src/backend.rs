@@ -209,6 +209,17 @@ pub trait Backend: Clone + Send + Sync + 'static {
         dtype: DType,
     ) -> Result<Vec<Self::Storage>>;
 
+    /// Broadcast add: adds `bias` to `x` with broadcasting.
+    /// Supports: [N,C,H,W] + [1,C,1,1] and [M,N] + [1,N] patterns.
+    fn broadcast_add(
+        &self,
+        x: &Self::Storage,
+        x_shape: &Shape,
+        bias: &Self::Storage,
+        bias_shape: &Shape,
+        dtype: DType,
+    ) -> Result<Self::Storage>;
+
     // Backend info
     fn name(&self) -> &str;
     fn device_name(&self) -> String;

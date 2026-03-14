@@ -493,6 +493,17 @@ impl Backend for CudaBackend {
         elementwise::chunk(&self.stream, storage, shape, chunks, dim, dtype)
     }
 
+    fn broadcast_add(
+        &self,
+        x: &Self::Storage,
+        x_shape: &Shape,
+        bias: &Self::Storage,
+        bias_shape: &Shape,
+        dtype: DType,
+    ) -> Result<Self::Storage> {
+        cudnn_ops::broadcast_add(&self.cudnn, &self.stream, x, x_shape, bias, bias_shape, dtype)
+    }
+
     // ----- Backend info -----------------------------------------------------
 
     fn name(&self) -> &str {

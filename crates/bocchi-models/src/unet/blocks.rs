@@ -896,8 +896,8 @@ fn cat_tensors_dim1<B: Backend>(a: &Tensor<B>, b: &Tensor<B>) -> Result<Tensor<B
 
 /// Broadcast-add a 4D tensor and a tensor with shape `[B, C, 1, 1]`.
 ///
-/// Since the backend `add` requires matching shapes, we manually broadcast
-/// the smaller tensor by repeating it across the spatial dimensions.
+/// Delegates to the backend `broadcast_add` operation, which uses
+/// cuDNN `cudnnAddTensor` on CUDA for efficient GPU-side broadcasting.
 fn broadcast_add_4d<B: Backend>(x: &Tensor<B>, bias: &Tensor<B>) -> Result<Tensor<B>> {
     let x_dims = x.shape().dims();
     let bias_dims = bias.shape().dims();
@@ -907,29 +907,20 @@ fn broadcast_add_4d<B: Backend>(x: &Tensor<B>, bias: &Tensor<B>) -> Result<Tenso
         return x + bias;
     }
 
-    // Broadcast [B, C, 1, 1] to [B, C, H, W] via data manipulation.
-    let (batch, channels, h, w) = (x_dims[0], x_dims[1], x_dims[2], x_dims[3]);
-    debug_assert_eq!(bias_dims[0], batch);
-    debug_assert_eq!(bias_dims[1], channels);
-    debug_assert_eq!(bias_dims[2], 1);
-    debug_assert_eq!(bias_dims[3], 1);
-
-    let x_data = x.to_vec_f32()?;
-    let bias_data = bias.to_vec_f32()?;
-    let mut out = x_data;
-
-    for b in 0..batch {
-        for c in 0..channels {
-            let bias_val = bias_data[b * channels + c];
-            for spatial in 0..(h * w) {
-                out[b * channels * h * w + c * h * w + spatial] += bias_val;
-            }
-        }
-    }
-
-    let result = Tensor::from_vec(out, x.shape().clone(), x.backend())?;
-    // Preserve input dtype (from_vec always creates f32)
-    result.to_dtype(x.dtype())
+    // Use backend broadcast_add (cuDNN AddTensor on CUDA)
+    let storage = x.backend().broadcast_add(
+        x.storage(),
+        x.shape(),
+        bias.storage(),
+        bias.shape(),
+        x.dtype(),
+    )?;
+    Ok(Tensor::from_storage(
+        storage,
+        x.shape().clone(),
+        x.dtype(),
+        x.backend(),
+    ))
 }
 
 /// Compute sinusoidal timestep embedding.

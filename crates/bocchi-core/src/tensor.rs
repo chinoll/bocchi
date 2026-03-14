@@ -516,9 +516,8 @@ impl<B: Backend> Tensor<B> {
 
     /// Add `other` to `self` with NumPy-style broadcasting.
     ///
-    /// Currently supports the common case of adding a 1-D tensor of shape
-    /// `[N]` to a 2-D tensor of shape `[M, N]`, which broadcasts the 1-D
-    /// tensor across the first dimension.
+    /// Delegates to the backend `broadcast_add` operation, which uses
+    /// cuDNN `cudnnAddTensor` on CUDA for efficient GPU-side broadcasting.
     pub fn broadcast_add(&self, other: &Self) -> Result<Self> {
         if self.dtype != other.dtype {
             return Err(BocchiError::DTypeMismatch {
@@ -540,29 +539,14 @@ impl<B: Backend> Tensor<B> {
             });
         }
 
-        // Handle [..., N] + [N] by broadcasting the 1-D bias across all
-        // leading dimensions.
-        let self_dims = self.shape.dims();
-        let other_dims = other.shape.dims();
-
-        if other_dims.len() == 1 && *self_dims.last().unwrap() == other_dims[0] {
-            let n = other_dims[0];
-            let total = self.shape.num_elements();
-            let a_data = self.to_vec_f32()?;
-            let b_data = other.to_vec_f32()?;
-            let mut out = vec![0.0f32; total];
-            for i in 0..total {
-                out[i] = a_data[i] + b_data[i % n];
-            }
-            let result = Tensor::from_vec(out, self.shape.clone(), &self.backend)?;
-            // Preserve input dtype (from_vec always creates f32)
-            result.to_dtype(self.dtype)
-        } else {
-            Err(BocchiError::InvalidShape(format!(
-                "broadcast_add: unsupported shape combination {} and {}",
-                self.shape, other.shape
-            )))
-        }
+        let storage = self.backend.broadcast_add(
+            &self.storage,
+            &self.shape,
+            &other.storage,
+            &other.shape,
+            self.dtype,
+        )?;
+        Ok(self.wrap(storage, self.shape.clone(), self.dtype))
     }
 
     // -----------------------------------------------------------------------

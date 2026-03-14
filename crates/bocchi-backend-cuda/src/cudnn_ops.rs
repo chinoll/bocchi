@@ -738,6 +738,168 @@ pub fn softmax(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Broadcast add via cudnnAddTensor
+// ---------------------------------------------------------------------------
+
+/// RAII wrapper for `cudnnTensorDescriptor_t` with custom 4D shape.
+struct TensorDesc4D(cudnn_sys::cudnnTensorDescriptor_t);
+
+impl TensorDesc4D {
+    /// Create a 4D tensor descriptor with shape `[n, c, h, w]` in NCHW format.
+    fn new(dtype: DType, n: i32, c: i32, h: i32, w: i32) -> Result<Self> {
+        let mut desc: cudnn_sys::cudnnTensorDescriptor_t = std::ptr::null_mut();
+        check(unsafe { cudnn_sys::cudnnCreateTensorDescriptor(&mut desc) })?;
+
+        let data_type = dtype_to_cudnn(dtype)?;
+
+        let status = unsafe {
+            cudnn_sys::cudnnSetTensor4dDescriptor(
+                desc,
+                cudnn_sys::cudnnTensorFormat_t::CUDNN_TENSOR_NCHW,
+                data_type,
+                n,
+                c,
+                h,
+                w,
+            )
+        };
+        if status != cudnn_sys::cudnnStatus_t::CUDNN_STATUS_SUCCESS {
+            unsafe {
+                cudnn_sys::cudnnDestroyTensorDescriptor(desc);
+            }
+            return Err(BocchiError::BackendError(format!(
+                "cudnnSetTensor4dDescriptor (broadcast_add) failed: {status:?}"
+            )));
+        }
+
+        Ok(Self(desc))
+    }
+}
+
+impl Drop for TensorDesc4D {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                cudnn_sys::cudnnDestroyTensorDescriptor(self.0);
+            }
+        }
+    }
+}
+
+/// Broadcast add via `cudnnAddTensor`: `output = x + bias` with broadcasting.
+///
+/// Supports:
+/// - 4D: `[N,C,H,W] + [N,C,1,1]` or `[N,C,H,W] + [1,C,1,1]`
+/// - 2D: `[M,N] + [N]` (mapped to `[1,1,M,N] + [1,1,1,N]`)
+/// - 3D: `[B,M,N] + [N]` (mapped to `[B,1,M,N] + [1,1,1,N]`)
+///
+/// `cudnnAddTensor` computes `C = alpha * A + beta * C` in-place on C,
+/// so we clone `x` into `output` first.
+pub fn broadcast_add(
+    handle: &CachedCudnnHandle,
+    stream: &Arc<CudaStream>,
+    x: &CudaStorage,
+    x_shape: &Shape,
+    bias: &CudaStorage,
+    bias_shape: &Shape,
+    dtype: DType,
+) -> Result<CudaStorage> {
+    let x_dims = x_shape.dims();
+    let bias_dims = bias_shape.dims();
+
+    // Map shapes to 4D for cuDNN
+    let (x_n, x_c, x_h, x_w) = match x_dims.len() {
+        4 => (x_dims[0] as i32, x_dims[1] as i32, x_dims[2] as i32, x_dims[3] as i32),
+        2 => (1i32, 1i32, x_dims[0] as i32, x_dims[1] as i32),
+        3 => (x_dims[0] as i32, 1i32, x_dims[1] as i32, x_dims[2] as i32),
+        _ => {
+            return Err(BocchiError::BackendError(format!(
+                "broadcast_add: unsupported x rank {}",
+                x_dims.len()
+            )));
+        }
+    };
+
+    let (b_n, b_c, b_h, b_w) = match (x_dims.len(), bias_dims.len()) {
+        (4, 4) => (bias_dims[0] as i32, bias_dims[1] as i32, bias_dims[2] as i32, bias_dims[3] as i32),
+        (2, 1) => (1i32, 1i32, 1i32, bias_dims[0] as i32),
+        (3, 1) => (1i32, 1i32, 1i32, bias_dims[0] as i32),
+        (3, 3) => (bias_dims[0] as i32, 1i32, bias_dims[1] as i32, bias_dims[2] as i32),
+        (2, 2) => (1i32, 1i32, bias_dims[0] as i32, bias_dims[1] as i32),
+        _ => {
+            return Err(BocchiError::BackendError(format!(
+                "broadcast_add: unsupported shape combination x={:?} bias={:?}",
+                x_dims, bias_dims
+            )));
+        }
+    };
+
+    let x_desc = TensorDesc4D::new(dtype, x_n, x_c, x_h, x_w)?;
+    let bias_desc = TensorDesc4D::new(dtype, b_n, b_c, b_h, b_w)?;
+
+    let alpha: f32 = 1.0;
+    let beta: f32 = 1.0; // add to existing output
+
+    // Clone x into output (cudnnAddTensor is in-place on C)
+    let mut output = crate::memory::clone_storage(stream, x)?;
+
+    match dtype {
+        DType::F32 => {
+            let bias_data = bias.as_f32();
+            let out = output.as_f32_mut();
+            check(unsafe {
+                cudnn_sys::cudnnAddTensor(
+                    handle.raw(),
+                    &alpha as *const f32 as *const c_void,
+                    bias_desc.0,
+                    bias_data.device_ptr(stream).0 as *const c_void,
+                    &beta as *const f32 as *const c_void,
+                    x_desc.0,
+                    out.device_ptr_mut(stream).0 as *mut c_void,
+                )
+            })?;
+        }
+        DType::F16 => {
+            let bias_data = bias.as_f16();
+            let out = output.as_f16_mut();
+            check(unsafe {
+                cudnn_sys::cudnnAddTensor(
+                    handle.raw(),
+                    &alpha as *const f32 as *const c_void,
+                    bias_desc.0,
+                    bias_data.device_ptr(stream).0 as *const c_void,
+                    &beta as *const f32 as *const c_void,
+                    x_desc.0,
+                    out.device_ptr_mut(stream).0 as *mut c_void,
+                )
+            })?;
+        }
+        DType::BF16 => {
+            let bias_data = bias.as_bf16();
+            let out = output.as_bf16_mut();
+            check(unsafe {
+                cudnn_sys::cudnnAddTensor(
+                    handle.raw(),
+                    &alpha as *const f32 as *const c_void,
+                    bias_desc.0,
+                    bias_data.device_ptr(stream).0 as *const c_void,
+                    &beta as *const f32 as *const c_void,
+                    x_desc.0,
+                    out.device_ptr_mut(stream).0 as *mut c_void,
+                )
+            })?;
+        }
+        other => {
+            return Err(BocchiError::BackendError(format!(
+                "broadcast_add: unsupported dtype {other}"
+            )));
+        }
+    }
+
+    Ok(output)
+}
+
 /// Negate every element via cuDNN: `y = -x`.
 ///
 /// Implemented as `cudnnScaleTensor` with `alpha = -1.0`.

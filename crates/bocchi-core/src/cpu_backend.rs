@@ -435,6 +435,17 @@ impl Backend for CpuBackend {
         todo!("CpuBackend::chunk not yet implemented")
     }
 
+    fn broadcast_add(
+        &self,
+        _x: &Self::Storage,
+        _x_shape: &Shape,
+        _bias: &Self::Storage,
+        _bias_shape: &Shape,
+        _dtype: DType,
+    ) -> Result<Self::Storage> {
+        todo!("CpuBackend::broadcast_add")
+    }
+
     // -----------------------------------------------------------------------
     // Backend info
     // -----------------------------------------------------------------------
