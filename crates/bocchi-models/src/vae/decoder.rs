@@ -14,7 +14,7 @@ use std::path::Path;
 use bocchi_core::backend::Conv2dConfig;
 use bocchi_core::nn::{Conv2d, GroupNorm, Linear};
 use bocchi_core::weights::SafeTensorsLoader;
-use bocchi_core::{Backend, BocchiError, DType, Result, Shape, Tensor};
+use bocchi_core::{AttnConfig, Backend, BocchiError, DType, Result, Shape, Tensor};
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -211,18 +211,28 @@ impl<B: Backend> VaeAttention<B> {
         // Transpose to [N, H*W, C]
         let x = x.transpose(1, 2)?;
 
-        // Q, K, V projections
+        // Q, K, V projections: [N, H*W, C]
         let q = self.query.forward(&x)?;
         let k = self.key.forward(&x)?;
         let v = self.value.forward(&x)?;
 
-        // Scaled dot-product attention (single head)
-        let scale = (self.channels as f64).sqrt();
-        let k_t = k.transpose(1, 2)?;
-        let attn_weights = q.matmul(&k_t)?;
-        let attn_weights = attn_weights.mul_scalar(1.0 / scale)?;
-        let attn_weights = attn_weights.softmax(-1)?;
-        let attn_output = attn_weights.matmul(&v)?;
+        // Use backend attention op (cuBLAS + cuDNN softmax on CUDA)
+        let cfg = AttnConfig {
+            num_heads: 1,
+            head_dim: self.channels,
+            causal: false,
+            scale: None,
+        };
+        let mask_storage: Option<&B::Storage> = None;
+        let attn_storage = q.backend().attention(
+            q.storage(), q.shape(),
+            k.storage(), k.shape(),
+            v.storage(), v.shape(),
+            mask_storage, &cfg, q.dtype(),
+        )?;
+        let attn_output = Tensor::from_storage(
+            attn_storage, q.shape().clone(), q.dtype(), q.backend(),
+        );
 
         // Project output
         let attn_output = self.proj_attn.forward(&attn_output)?;

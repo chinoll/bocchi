@@ -333,16 +333,6 @@ impl Backend for CudaBackend {
         elementwise::mean(&self.module, &self.stream, a, shape, dtype, dim)
     }
 
-    fn softmax(
-        &self,
-        a: &Self::Storage,
-        shape: &Shape,
-        dtype: DType,
-        dim: usize,
-    ) -> Result<Self::Storage> {
-        cudnn_ops::softmax(&self.cudnn, &self.stream, a, shape, dtype, dim)
-    }
-
     // ----- Matrix ops -------------------------------------------------------
 
     fn matmul(

@@ -288,8 +288,46 @@ impl<B: Backend> Tensor<B> {
                 self.shape.dims().len()
             )));
         }
-        let storage = self.backend.softmax(&self.storage, &self.shape, self.dtype, axis)?;
-        Ok(self.wrap(storage, self.shape.clone(), self.dtype))
+
+        let dims = self.shape.dims();
+        let axis_size = dims[axis];
+        let outer: usize = dims[..axis].iter().product();
+        let inner: usize = dims[axis + 1..].iter().product();
+        let total = self.shape.num_elements();
+
+        tracing::warn!(
+            "Tensor::softmax CPU fallback (shape={:?}, dim={axis}). \
+             Hot-path attention should use backend attention() op instead.",
+            self.shape.dims()
+        );
+
+        let data = self.to_vec_f32()?;
+        let mut out = vec![0.0f32; total];
+
+        for o in 0..outer {
+            for i in 0..inner {
+                let mut max_val = f32::NEG_INFINITY;
+                for k in 0..axis_size {
+                    let idx = (o * axis_size + k) * inner + i;
+                    if data[idx] > max_val {
+                        max_val = data[idx];
+                    }
+                }
+                let mut sum = 0.0f32;
+                for k in 0..axis_size {
+                    let idx = (o * axis_size + k) * inner + i;
+                    let e = (data[idx] - max_val).exp();
+                    out[idx] = e;
+                    sum += e;
+                }
+                for k in 0..axis_size {
+                    let idx = (o * axis_size + k) * inner + i;
+                    out[idx] /= sum;
+                }
+            }
+        }
+
+        Tensor::from_vec(out, self.shape.clone(), &self.backend)
     }
 
     // -----------------------------------------------------------------------
