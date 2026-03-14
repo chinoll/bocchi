@@ -160,6 +160,11 @@ impl CudaBackend {
 // Backend trait implementation
 // ---------------------------------------------------------------------------
 
+/// Emit warning when an op runs in fp32 without explicit opt-in.
+fn check_fp32(op: &str, dtype: DType) {
+    bocchi_core::warn_fp32_fallback(op, dtype);
+}
+
 impl Backend for CudaBackend {
     type Storage = CudaStorage;
 
@@ -211,102 +216,64 @@ impl Backend for CudaBackend {
     // ----- Unary ops (cuDNN where supported, PTX fallback otherwise) --------
 
     fn neg(&self, a: &Self::Storage, shape: &Shape, dtype: DType) -> Result<Self::Storage> {
-        // cuDNN: ScaleTensor with alpha=-1
+        check_fp32("neg", dtype);
         cudnn_ops::neg(&self.cudnn, &self.stream, a, shape, dtype)
     }
 
     fn abs(&self, a: &Self::Storage, shape: &Shape, dtype: DType) -> Result<Self::Storage> {
-        // No cuDNN equivalent -- keep PTX kernel
+        check_fp32("abs", dtype);
         elementwise::abs(&self.module, &self.stream, a, shape, dtype)
     }
 
     fn sqrt(&self, a: &Self::Storage, shape: &Shape, dtype: DType) -> Result<Self::Storage> {
-        // cuDNN: OpTensor(SQRT)
+        check_fp32("sqrt", dtype);
         cudnn_ops::sqrt(&self.cudnn, &self.stream, a, shape, dtype)
     }
 
     fn gelu(&self, a: &Self::Storage, shape: &Shape, dtype: DType) -> Result<Self::Storage> {
-        // No cuDNN equivalent (only graph API) -- keep PTX kernel
+        check_fp32("gelu", dtype);
         elementwise::gelu(&self.module, &self.stream, a, shape, dtype)
     }
 
     fn silu(&self, a: &Self::Storage, shape: &Shape, dtype: DType) -> Result<Self::Storage> {
-        // cuDNN: ActivationForward(SWISH)
+        check_fp32("silu", dtype);
         cudnn_ops::silu(&self.cudnn, &self.stream, a, shape, dtype)
     }
 
     fn sigmoid(&self, a: &Self::Storage, shape: &Shape, dtype: DType) -> Result<Self::Storage> {
-        // cuDNN: ActivationForward(SIGMOID)
+        check_fp32("sigmoid", dtype);
         cudnn_ops::sigmoid(&self.cudnn, &self.stream, a, shape, dtype)
     }
 
     // ----- Binary ops (cuDNN OpTensor for add/sub/mul, PTX for div) --------
 
-    fn add(
-        &self,
-        a: &Self::Storage,
-        b: &Self::Storage,
-        shape: &Shape,
-        dtype: DType,
-    ) -> Result<Self::Storage> {
-        // cuDNN: OpTensor(ADD)
+    fn add(&self, a: &Self::Storage, b: &Self::Storage, shape: &Shape, dtype: DType) -> Result<Self::Storage> {
+        check_fp32("add", dtype);
         cudnn_ops::add(&self.cudnn, &self.stream, a, b, shape, dtype)
     }
 
-    fn sub(
-        &self,
-        a: &Self::Storage,
-        b: &Self::Storage,
-        shape: &Shape,
-        dtype: DType,
-    ) -> Result<Self::Storage> {
-        // cuDNN: OpTensor(ADD) with alpha2=-1
+    fn sub(&self, a: &Self::Storage, b: &Self::Storage, shape: &Shape, dtype: DType) -> Result<Self::Storage> {
+        check_fp32("sub", dtype);
         cudnn_ops::sub(&self.cudnn, &self.stream, a, b, shape, dtype)
     }
 
-    fn mul(
-        &self,
-        a: &Self::Storage,
-        b: &Self::Storage,
-        shape: &Shape,
-        dtype: DType,
-    ) -> Result<Self::Storage> {
-        // cuDNN: OpTensor(MUL)
+    fn mul(&self, a: &Self::Storage, b: &Self::Storage, shape: &Shape, dtype: DType) -> Result<Self::Storage> {
+        check_fp32("mul", dtype);
         cudnn_ops::mul(&self.cudnn, &self.stream, a, b, shape, dtype)
     }
 
-    fn div(
-        &self,
-        a: &Self::Storage,
-        b: &Self::Storage,
-        shape: &Shape,
-        dtype: DType,
-    ) -> Result<Self::Storage> {
-        // No cuDNN equivalent -- keep PTX kernel
+    fn div(&self, a: &Self::Storage, b: &Self::Storage, shape: &Shape, dtype: DType) -> Result<Self::Storage> {
+        check_fp32("div", dtype);
         elementwise::div(&self.module, &self.stream, a, b, shape, dtype)
     }
 
-    // ----- Scalar ops (cuDNN ScaleTensor for mul_scalar, PTX for add_scalar)
-
-    fn add_scalar(
-        &self,
-        a: &Self::Storage,
-        scalar: f64,
-        shape: &Shape,
-        dtype: DType,
-    ) -> Result<Self::Storage> {
-        // Awkward with cuDNN (no native add-scalar op) -- keep PTX kernel
+    fn add_scalar(&self, a: &Self::Storage, scalar: f64, shape: &Shape, dtype: DType) -> Result<Self::Storage> {
+        check_fp32("add_scalar", dtype);
         elementwise::add_scalar(&self.module, &self.stream, a, scalar, shape, dtype)
     }
 
-    fn mul_scalar(
-        &self,
-        a: &Self::Storage,
-        scalar: f64,
-        shape: &Shape,
-        dtype: DType,
-    ) -> Result<Self::Storage> {
-        // cuDNN: ScaleTensor (in-place, we clone first)
+    fn mul_scalar(&self, a: &Self::Storage, scalar: f64, shape: &Shape, dtype: DType) -> Result<Self::Storage> {
+        check_fp32("mul_scalar", dtype);
         cudnn_ops::mul_scalar(&self.cudnn, &self.stream, a, scalar, shape, dtype)
     }
 
@@ -338,27 +305,13 @@ impl Backend for CudaBackend {
 
     // ----- Matrix ops -------------------------------------------------------
 
-    fn matmul(
-        &self,
-        a: &Self::Storage,
-        a_shape: &Shape,
-        b: &Self::Storage,
-        b_shape: &Shape,
-        dtype: DType,
-    ) -> Result<Self::Storage> {
+    fn matmul(&self, a: &Self::Storage, a_shape: &Shape, b: &Self::Storage, b_shape: &Shape, dtype: DType) -> Result<Self::Storage> {
+        check_fp32("matmul", dtype);
         blas::matmul(&self.blas, &self.stream, a, a_shape, b, b_shape, dtype)
     }
 
-    fn conv2d(
-        &self,
-        input: &Self::Storage,
-        input_shape: &Shape,
-        weight: &Self::Storage,
-        weight_shape: &Shape,
-        bias: Option<&Self::Storage>,
-        cfg: &Conv2dConfig,
-        dtype: DType,
-    ) -> Result<Self::Storage> {
+    fn conv2d(&self, input: &Self::Storage, input_shape: &Shape, weight: &Self::Storage, weight_shape: &Shape, bias: Option<&Self::Storage>, cfg: &Conv2dConfig, dtype: DType) -> Result<Self::Storage> {
+        check_fp32("conv2d", dtype);
         conv::conv2d(
             &self.cudnn,
             &self.stream,
@@ -374,16 +327,8 @@ impl Backend for CudaBackend {
 
     // ----- Normalization ----------------------------------------------------
 
-    fn group_norm(
-        &self,
-        input: &Self::Storage,
-        input_shape: &Shape,
-        weight: &Self::Storage,
-        bias: &Self::Storage,
-        num_groups: usize,
-        eps: f64,
-        dtype: DType,
-    ) -> Result<Self::Storage> {
+    fn group_norm(&self, input: &Self::Storage, input_shape: &Shape, weight: &Self::Storage, bias: &Self::Storage, num_groups: usize, eps: f64, dtype: DType) -> Result<Self::Storage> {
+        check_fp32("group_norm", dtype);
         norm::group_norm(
             &self.module,
             &self.stream,
@@ -397,15 +342,8 @@ impl Backend for CudaBackend {
         )
     }
 
-    fn layer_norm(
-        &self,
-        input: &Self::Storage,
-        input_shape: &Shape,
-        weight: &Self::Storage,
-        bias: &Self::Storage,
-        eps: f64,
-        dtype: DType,
-    ) -> Result<Self::Storage> {
+    fn layer_norm(&self, input: &Self::Storage, input_shape: &Shape, weight: &Self::Storage, bias: &Self::Storage, eps: f64, dtype: DType) -> Result<Self::Storage> {
+        check_fp32("layer_norm", dtype);
         norm::layer_norm(
             &self.module,
             &self.stream,
@@ -420,6 +358,7 @@ impl Backend for CudaBackend {
 
     // ----- Attention --------------------------------------------------------
 
+    #[allow(clippy::too_many_arguments)]
     fn attention(
         &self,
         q: &Self::Storage,
@@ -432,21 +371,8 @@ impl Backend for CudaBackend {
         cfg: &AttnConfig,
         dtype: DType,
     ) -> Result<Self::Storage> {
-        attention::attention(
-            &self.cudnn,
-            &self.module,
-            &self.blas,
-            &self.stream,
-            q,
-            q_shape,
-            k,
-            k_shape,
-            v,
-            v_shape,
-            mask,
-            cfg,
-            dtype,
-        )
+        check_fp32("attention", dtype);
+        attention::attention(&self.cudnn, &self.module, &self.blas, &self.stream, q, q_shape, k, k_shape, v, v_shape, mask, cfg, dtype)
     }
 
     // ----- Shape ops --------------------------------------------------------
@@ -494,17 +420,12 @@ impl Backend for CudaBackend {
     }
 
     fn upsample_nearest2x(&self, input: &Self::Storage, shape: &Shape, dtype: DType) -> Result<Self::Storage> {
+        check_fp32("upsample_nearest2x", dtype);
         elementwise::upsample_nearest2x(&self.module, &self.stream, input, shape, dtype)
     }
 
-    fn broadcast_add(
-        &self,
-        x: &Self::Storage,
-        x_shape: &Shape,
-        bias: &Self::Storage,
-        bias_shape: &Shape,
-        dtype: DType,
-    ) -> Result<Self::Storage> {
+    fn broadcast_add(&self, x: &Self::Storage, x_shape: &Shape, bias: &Self::Storage, bias_shape: &Shape, dtype: DType) -> Result<Self::Storage> {
+        check_fp32("broadcast_add", dtype);
         cudnn_ops::broadcast_add(&self.cudnn, &self.stream, x, x_shape, bias, bias_shape, dtype)
     }
 
