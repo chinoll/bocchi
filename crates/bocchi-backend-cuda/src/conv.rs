@@ -291,9 +291,41 @@ pub fn conv2d(
         w_out as i32,
     )?;
 
-    // --- Algorithm selection and workspace ---
+    // --- Algorithm selection (auto-tune) and workspace ---
 
-    let algo = cudnn_sys::cudnnConvolutionFwdAlgo_t::CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM;
+    let algo = {
+        let mut perf_results = [cudnn_sys::cudnnConvolutionFwdAlgoPerf_t {
+            algo: cudnn_sys::cudnnConvolutionFwdAlgo_t::CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM,
+            status: cudnn_sys::cudnnStatus_t::CUDNN_STATUS_SUCCESS,
+            time: 0.0,
+            memory: 0,
+            determinism: cudnn_sys::cudnnDeterminism_t::CUDNN_NON_DETERMINISTIC,
+            mathType: cudnn_sys::cudnnMathType_t::CUDNN_DEFAULT_MATH,
+            reserved: [0i32; 3],
+        }; 8];
+        let mut returned_count: i32 = 0;
+        check(unsafe {
+            cudnn_sys::cudnnGetConvolutionForwardAlgorithm_v7(
+                handle,
+                x_desc.0,
+                w_desc.0,
+                conv_desc.0,
+                y_desc.0,
+                8,
+                &mut returned_count,
+                perf_results.as_mut_ptr(),
+            )
+        })?;
+        // Pick the fastest algo that succeeded
+        let mut best = cudnn_sys::cudnnConvolutionFwdAlgo_t::CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM;
+        for i in 0..returned_count as usize {
+            if perf_results[i].status == cudnn_sys::cudnnStatus_t::CUDNN_STATUS_SUCCESS {
+                best = perf_results[i].algo;
+                break;
+            }
+        }
+        best
+    };
 
     let mut ws_size: usize = 0;
     check(unsafe {
