@@ -610,6 +610,134 @@ pub fn mul_scalar(
     Ok(output)
 }
 
+// ---------------------------------------------------------------------------
+// Softmax via cudnnSoftmaxForward
+// ---------------------------------------------------------------------------
+
+/// Softmax along a specific dimension via cuDNN.
+///
+/// Reshapes the tensor descriptor so that the target dimension maps to
+/// the C dimension in NCHW format, then uses `CUDNN_SOFTMAX_MODE_CHANNEL`
+/// to compute softmax over that dimension.
+///
+/// For a tensor with shape `[d0, d1, ..., dn]` and softmax dim `axis`:
+///   - outer = product of dims before `axis`
+///   - axis_size = dims[axis]
+///   - inner = product of dims after `axis`
+///   - Descriptor: N=outer, C=axis_size, H=inner, W=1
+pub fn softmax(
+    handle: &CachedCudnnHandle,
+    stream: &Arc<CudaStream>,
+    input: &CudaStorage,
+    shape: &Shape,
+    dtype: DType,
+    dim: usize,
+) -> Result<CudaStorage> {
+    let dims = shape.dims();
+    let outer: usize = dims[..dim].iter().product();
+    let axis_size = dims[dim];
+    let inner: usize = dims[dim + 1..].iter().product();
+
+    // outer can be 0 only for empty tensors; axis_size=1 is a no-op but still valid.
+    let outer = if outer == 0 { 1 } else { outer };
+    let inner = if inner == 0 { 1 } else { inner };
+
+    let n = shape.num_elements();
+    let data_type = dtype_to_cudnn(dtype)?;
+
+    // Create 4D descriptor: [outer, axis_size, inner, 1]
+    let make_desc = || -> Result<TensorDesc> {
+        let mut desc: cudnn_sys::cudnnTensorDescriptor_t = std::ptr::null_mut();
+        check(unsafe { cudnn_sys::cudnnCreateTensorDescriptor(&mut desc) })?;
+        let status = unsafe {
+            cudnn_sys::cudnnSetTensor4dDescriptor(
+                desc,
+                cudnn_sys::cudnnTensorFormat_t::CUDNN_TENSOR_NCHW,
+                data_type,
+                outer as i32,
+                axis_size as i32,
+                inner as i32,
+                1,
+            )
+        };
+        if status != cudnn_sys::cudnnStatus_t::CUDNN_STATUS_SUCCESS {
+            unsafe {
+                cudnn_sys::cudnnDestroyTensorDescriptor(desc);
+            }
+            return Err(BocchiError::BackendError(format!(
+                "cudnnSetTensor4dDescriptor (softmax) failed: {status:?}"
+            )));
+        }
+        Ok(TensorDesc(desc))
+    };
+
+    let x_desc = make_desc()?;
+    let y_desc = make_desc()?;
+
+    let alpha: f32 = 1.0;
+    let beta: f32 = 0.0;
+
+    match dtype {
+        DType::F32 => {
+            let x = input.as_f32();
+            let mut y = stream.alloc_zeros::<f32>(n).map_err(driver_err)?;
+            check(unsafe {
+                cudnn_sys::cudnnSoftmaxForward(
+                    handle.raw(),
+                    cudnn_sys::cudnnSoftmaxAlgorithm_t::CUDNN_SOFTMAX_ACCURATE,
+                    cudnn_sys::cudnnSoftmaxMode_t::CUDNN_SOFTMAX_MODE_CHANNEL,
+                    &alpha as *const f32 as *const c_void,
+                    x_desc.0,
+                    x.device_ptr(stream).0 as *const c_void,
+                    &beta as *const f32 as *const c_void,
+                    y_desc.0,
+                    y.device_ptr_mut(stream).0 as *mut c_void,
+                )
+            })?;
+            Ok(CudaStorage::F32(y))
+        }
+        DType::F16 => {
+            let x = input.as_f16();
+            let mut y = stream.alloc_zeros::<half::f16>(n).map_err(driver_err)?;
+            check(unsafe {
+                cudnn_sys::cudnnSoftmaxForward(
+                    handle.raw(),
+                    cudnn_sys::cudnnSoftmaxAlgorithm_t::CUDNN_SOFTMAX_ACCURATE,
+                    cudnn_sys::cudnnSoftmaxMode_t::CUDNN_SOFTMAX_MODE_CHANNEL,
+                    &alpha as *const f32 as *const c_void,
+                    x_desc.0,
+                    x.device_ptr(stream).0 as *const c_void,
+                    &beta as *const f32 as *const c_void,
+                    y_desc.0,
+                    y.device_ptr_mut(stream).0 as *mut c_void,
+                )
+            })?;
+            Ok(CudaStorage::F16(y))
+        }
+        DType::BF16 => {
+            let x = input.as_bf16();
+            let mut y = stream.alloc_zeros::<half::bf16>(n).map_err(driver_err)?;
+            check(unsafe {
+                cudnn_sys::cudnnSoftmaxForward(
+                    handle.raw(),
+                    cudnn_sys::cudnnSoftmaxAlgorithm_t::CUDNN_SOFTMAX_ACCURATE,
+                    cudnn_sys::cudnnSoftmaxMode_t::CUDNN_SOFTMAX_MODE_CHANNEL,
+                    &alpha as *const f32 as *const c_void,
+                    x_desc.0,
+                    x.device_ptr(stream).0 as *const c_void,
+                    &beta as *const f32 as *const c_void,
+                    y_desc.0,
+                    y.device_ptr_mut(stream).0 as *mut c_void,
+                )
+            })?;
+            Ok(CudaStorage::BF16(y))
+        }
+        other => Err(BocchiError::BackendError(format!(
+            "softmax: unsupported dtype {other}"
+        ))),
+    }
+}
+
 /// Negate every element via cuDNN: `y = -x`.
 ///
 /// Implemented as `cudnnScaleTensor` with `alpha = -1.0`.

@@ -239,6 +239,16 @@ impl Backend for CpuBackend {
         todo!("CpuBackend::mean not yet implemented")
     }
 
+    fn softmax(
+        &self,
+        _a: &Self::Storage,
+        _shape: &Shape,
+        _dtype: DType,
+        _dim: usize,
+    ) -> Result<Self::Storage> {
+        todo!("CpuBackend::softmax")
+    }
+
     // -----------------------------------------------------------------------
     // Matrix ops
     // -----------------------------------------------------------------------

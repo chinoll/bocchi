@@ -123,6 +123,13 @@ pub trait Backend: Clone + Send + Sync + 'static {
         dtype: DType,
         dim: usize,
     ) -> Result<Self::Storage>;
+    fn softmax(
+        &self,
+        a: &Self::Storage,
+        shape: &Shape,
+        dtype: DType,
+        dim: usize,
+    ) -> Result<Self::Storage>;
 
     // Matrix ops
     fn matmul(
