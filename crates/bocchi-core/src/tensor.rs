@@ -485,6 +485,9 @@ impl<B: Backend> Tensor<B> {
     // -----------------------------------------------------------------------
 
     /// Return a new tensor with a different shape but the same data.
+    ///
+    /// Zero-copy: reuses the same underlying storage (Arc increment only).
+    /// No GPU memory allocation or data copy occurs.
     pub fn reshape(&self, new_shape: Shape) -> Result<Self> {
         if new_shape.num_elements() != self.shape.num_elements() {
             return Err(BocchiError::InvalidShape(format!(
@@ -495,8 +498,14 @@ impl<B: Backend> Tensor<B> {
                 new_shape.num_elements(),
             )));
         }
-        let storage = self.backend.reshape(&self.storage, &self.shape, &new_shape)?;
-        Ok(self.wrap(storage, new_shape, self.dtype))
+        // Zero-copy: just change shape metadata, reuse the same storage Arc.
+        Ok(Self {
+            id: next_id(),
+            storage: Arc::clone(&self.storage),
+            shape: new_shape,
+            dtype: self.dtype,
+            backend: self.backend.clone(),
+        })
     }
 
     /// Transpose two dimensions.

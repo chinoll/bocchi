@@ -384,6 +384,8 @@ impl Backend for CudaBackend {
         _dst_shape: &Shape,
     ) -> Result<Self::Storage> {
         // Reshape for contiguous data is just a clone of the buffer.
+        // NOTE: The Tensor layer now handles zero-copy reshape by reusing
+        // Arc<Storage>. This method is only called as a fallback.
         memory::clone_storage(&self.stream, storage)
     }
 
