@@ -73,12 +73,58 @@ pub fn attention(
     cfg: &AttnConfig,
     dtype: DType,
 ) -> Result<CudaStorage> {
-    // Try cuDNN fused MHA first (no mask support in cuDNN MHA path currently).
+    // Try cuDNN fused MHA (flash attention) first.
+    // cuDNN MHA requires 4D [B, H, S, D]. If input is 3D [B, S, H*D],
+    // reshape to 4D before calling.
     if mask.is_none() {
-        match attention_cudnn_mha(cudnn_handle, stream, q, q_shape, k, k_shape, v, v_shape, cfg, dtype) {
-            Ok(out) => return Ok(out),
-            Err(_) => {
-                // Fallback to cuBLAS + softmax path silently.
+        let q_dims = q_shape.dims();
+        let is_3d = q_dims.len() == 3 && cfg.num_heads > 1;
+
+        let (q4, q4_shape, k4, k4_shape, v4, v4_shape);
+        let (q_ref, q_shape_ref, k_ref, k_shape_ref, v_ref, v_shape_ref);
+
+        if is_3d {
+            // Reshape [B, S, H*D] -> [B, H, S, D] via the existing kernel
+            let batch = q_dims[0];
+            let seq_q = q_dims[1];
+            let seq_k = k_shape.dims()[1];
+            let hd = cfg.head_dim;
+            let nh = cfg.num_heads;
+
+            q4 = reshape_bshd_to_bhsd(stream, module, q, batch, seq_q, nh, hd, dtype)?;
+            k4 = reshape_bshd_to_bhsd(stream, module, k, batch, seq_k, nh, hd, dtype)?;
+            v4 = reshape_bshd_to_bhsd(stream, module, v, batch, seq_k, nh, hd, dtype)?;
+            q4_shape = Shape::new(vec![batch, nh, seq_q, hd]);
+            k4_shape = Shape::new(vec![batch, nh, seq_k, hd]);
+            v4_shape = Shape::new(vec![batch, nh, seq_k, hd]);
+            q_ref = &q4;
+            q_shape_ref = &q4_shape;
+            k_ref = &k4;
+            k_shape_ref = &k4_shape;
+            v_ref = &v4;
+            v_shape_ref = &v4_shape;
+        } else {
+            q_ref = q;
+            q_shape_ref = q_shape;
+            k_ref = k;
+            k_shape_ref = k_shape;
+            v_ref = v;
+            v_shape_ref = v_shape;
+        }
+
+        match attention_cudnn_mha(cudnn_handle, stream, q_ref, q_shape_ref, k_ref, k_shape_ref, v_ref, v_shape_ref, cfg, dtype) {
+            Ok(out) => {
+                // If we reshaped to 4D, reshape output back to 3D [B, S, H*D]
+                if is_3d {
+                    let batch = q_dims[0];
+                    let seq_q = q_dims[1];
+                    let final_out = reshape_bhsd_to_bshd(stream, module, &out, batch, seq_q, cfg.num_heads, cfg.head_dim, dtype)?;
+                    return Ok(final_out);
+                }
+                return Ok(out);
+            }
+            Err(e) => {
+                tracing::debug!("cuDNN MHA failed ({e}), falling back to cuBLAS+softmax");
             }
         }
     }
@@ -474,15 +520,15 @@ fn attention_cublas_softmax(
     let k_ptr: &CudaSlice<f32>;
     let v_ptr: &CudaSlice<f32>;
 
-    let (q_reshaped, k_reshaped, v_reshaped);
+    let (q_reshaped_storage, k_reshaped_storage, v_reshaped_storage);
     if need_reshape {
-        // Reshape [B, S, H*D] -> [B*H, S, D] via a custom transpose
-        q_reshaped = reshape_bshd_to_bhsd(stream, module, q_work.as_f32(), q_dims[0], seq_q, cfg.num_heads, head_dim)?;
-        k_reshaped = reshape_bshd_to_bhsd(stream, module, k_work.as_f32(), k_dims[0], seq_k, cfg.num_heads, head_dim)?;
-        v_reshaped = reshape_bshd_to_bhsd(stream, module, v_work.as_f32(), k_dims[0], seq_k, cfg.num_heads, head_dim)?;
-        q_ptr = &q_reshaped;
-        k_ptr = &k_reshaped;
-        v_ptr = &v_reshaped;
+        // Reshape [B, S, H*D] -> [B*H, S, D] via a custom transpose (always f32 in this path)
+        q_reshaped_storage = reshape_bshd_to_bhsd(stream, module, q_work, q_dims[0], seq_q, cfg.num_heads, head_dim, DType::F32)?;
+        k_reshaped_storage = reshape_bshd_to_bhsd(stream, module, k_work, k_dims[0], seq_k, cfg.num_heads, head_dim, DType::F32)?;
+        v_reshaped_storage = reshape_bshd_to_bhsd(stream, module, v_work, k_dims[0], seq_k, cfg.num_heads, head_dim, DType::F32)?;
+        q_ptr = q_reshaped_storage.as_f32();
+        k_ptr = k_reshaped_storage.as_f32();
+        v_ptr = v_reshaped_storage.as_f32();
     } else {
         // Borrow the f32 data directly — no dummy allocations needed
         q_ptr = q_work.as_f32();
@@ -683,8 +729,8 @@ fn attention_cublas_softmax(
     // [B*H, S_q, D] -> [B, S_q, H*D]
     let f32_result = if need_reshape {
         let batch = q_dims[0];
-        let final_output = reshape_bhsd_to_bshd(stream, module, &output, batch, seq_q, cfg.num_heads, head_dim)?;
-        CudaStorage::F32(final_output)
+        let output_storage = CudaStorage::F32(output);
+        reshape_bhsd_to_bshd(stream, module, &output_storage, batch, seq_q, cfg.num_heads, head_dim, DType::F32)?
     } else {
         CudaStorage::F32(output)
     };
@@ -708,19 +754,26 @@ fn attention_cublas_softmax(
 ///
 /// Output memory layout:
 ///   `output[(b*H + h)][s][d]` — head h of batch b at seq pos s, dim d
+///
+/// Supports f32, f16, and bf16 via dtype-templated CUDA kernels.
 fn reshape_bshd_to_bhsd(
     stream: &Arc<CudaStream>,
     module: &Arc<CudaModule>,
-    input: &CudaSlice<f32>,
+    input: &CudaStorage,
     batch: usize,
     seq_len: usize,
     num_heads: usize,
     head_dim: usize,
-) -> Result<CudaSlice<f32>> {
+    dtype: DType,
+) -> Result<CudaStorage> {
     let total = batch * num_heads * seq_len * head_dim;
-    let mut output = stream.alloc_zeros::<f32>(total).map_err(driver_err)?;
-
-    let func = module.load_function("reshape_bshd_to_bhsd_f32").map_err(driver_err)?;
+    let suffix = match dtype {
+        DType::F32 => "f32",
+        DType::F16 => "f16",
+        DType::BF16 => "bf16",
+        _ => return Err(BocchiError::BackendError(format!("reshape_bshd_to_bhsd: unsupported dtype {dtype}"))),
+    };
+    let func = module.load_function(&format!("reshape_bshd_to_bhsd_{suffix}")).map_err(driver_err)?;
     let n = total as u32;
     let launch_cfg = LaunchConfig {
         grid_dim: ((n + 255) / 256, 1, 1),
@@ -728,37 +781,68 @@ fn reshape_bshd_to_bhsd(
         shared_mem_bytes: 0,
     };
 
-    unsafe {
-        stream
-            .launch_builder(&func)
-            .arg(input)
-            .arg(&mut output)
-            .arg(&(batch as u32))
-            .arg(&(seq_len as u32))
-            .arg(&(num_heads as u32))
-            .arg(&(head_dim as u32))
-            .arg(&n)
-            .launch(launch_cfg)
-            .map_err(driver_err)?;
+    match dtype {
+        DType::F32 => {
+            let inp = input.as_f32();
+            let mut output = stream.alloc_zeros::<f32>(total).map_err(driver_err)?;
+            unsafe {
+                stream.launch_builder(&func)
+                    .arg(inp).arg(&mut output)
+                    .arg(&(batch as u32)).arg(&(seq_len as u32))
+                    .arg(&(num_heads as u32)).arg(&(head_dim as u32)).arg(&n)
+                    .launch(launch_cfg).map_err(driver_err)?;
+            }
+            Ok(CudaStorage::F32(output))
+        }
+        DType::F16 => {
+            let inp = input.as_f16();
+            let mut output = stream.alloc_zeros::<half::f16>(total).map_err(driver_err)?;
+            unsafe {
+                stream.launch_builder(&func)
+                    .arg(inp).arg(&mut output)
+                    .arg(&(batch as u32)).arg(&(seq_len as u32))
+                    .arg(&(num_heads as u32)).arg(&(head_dim as u32)).arg(&n)
+                    .launch(launch_cfg).map_err(driver_err)?;
+            }
+            Ok(CudaStorage::F16(output))
+        }
+        DType::BF16 => {
+            let inp = input.as_bf16();
+            let mut output = stream.alloc_zeros::<half::bf16>(total).map_err(driver_err)?;
+            unsafe {
+                stream.launch_builder(&func)
+                    .arg(inp).arg(&mut output)
+                    .arg(&(batch as u32)).arg(&(seq_len as u32))
+                    .arg(&(num_heads as u32)).arg(&(head_dim as u32)).arg(&n)
+                    .launch(launch_cfg).map_err(driver_err)?;
+            }
+            Ok(CudaStorage::BF16(output))
+        }
+        _ => Err(BocchiError::BackendError(format!("reshape_bshd_to_bhsd: unsupported dtype {dtype}")))
     }
-
-    Ok(output)
 }
 
 /// Reshape [B*H, S, D] back to [B, S, H*D].
+///
+/// Supports f32, f16, and bf16 via dtype-templated CUDA kernels.
 fn reshape_bhsd_to_bshd(
     stream: &Arc<CudaStream>,
     module: &Arc<CudaModule>,
-    input: &CudaSlice<f32>,
+    input: &CudaStorage,
     batch: usize,
     seq_len: usize,
     num_heads: usize,
     head_dim: usize,
-) -> Result<CudaSlice<f32>> {
+    dtype: DType,
+) -> Result<CudaStorage> {
     let total = batch * num_heads * seq_len * head_dim;
-    let mut output = stream.alloc_zeros::<f32>(total).map_err(driver_err)?;
-
-    let func = module.load_function("reshape_bhsd_to_bshd_f32").map_err(driver_err)?;
+    let suffix = match dtype {
+        DType::F32 => "f32",
+        DType::F16 => "f16",
+        DType::BF16 => "bf16",
+        _ => return Err(BocchiError::BackendError(format!("reshape_bhsd_to_bshd: unsupported dtype {dtype}"))),
+    };
+    let func = module.load_function(&format!("reshape_bhsd_to_bshd_{suffix}")).map_err(driver_err)?;
     let n = total as u32;
     let launch_cfg = LaunchConfig {
         grid_dim: ((n + 255) / 256, 1, 1),
@@ -766,19 +850,43 @@ fn reshape_bhsd_to_bshd(
         shared_mem_bytes: 0,
     };
 
-    unsafe {
-        stream
-            .launch_builder(&func)
-            .arg(input)
-            .arg(&mut output)
-            .arg(&(batch as u32))
-            .arg(&(seq_len as u32))
-            .arg(&(num_heads as u32))
-            .arg(&(head_dim as u32))
-            .arg(&n)
-            .launch(launch_cfg)
-            .map_err(driver_err)?;
+    match dtype {
+        DType::F32 => {
+            let inp = input.as_f32();
+            let mut output = stream.alloc_zeros::<f32>(total).map_err(driver_err)?;
+            unsafe {
+                stream.launch_builder(&func)
+                    .arg(inp).arg(&mut output)
+                    .arg(&(batch as u32)).arg(&(seq_len as u32))
+                    .arg(&(num_heads as u32)).arg(&(head_dim as u32)).arg(&n)
+                    .launch(launch_cfg).map_err(driver_err)?;
+            }
+            Ok(CudaStorage::F32(output))
+        }
+        DType::F16 => {
+            let inp = input.as_f16();
+            let mut output = stream.alloc_zeros::<half::f16>(total).map_err(driver_err)?;
+            unsafe {
+                stream.launch_builder(&func)
+                    .arg(inp).arg(&mut output)
+                    .arg(&(batch as u32)).arg(&(seq_len as u32))
+                    .arg(&(num_heads as u32)).arg(&(head_dim as u32)).arg(&n)
+                    .launch(launch_cfg).map_err(driver_err)?;
+            }
+            Ok(CudaStorage::F16(output))
+        }
+        DType::BF16 => {
+            let inp = input.as_bf16();
+            let mut output = stream.alloc_zeros::<half::bf16>(total).map_err(driver_err)?;
+            unsafe {
+                stream.launch_builder(&func)
+                    .arg(inp).arg(&mut output)
+                    .arg(&(batch as u32)).arg(&(seq_len as u32))
+                    .arg(&(num_heads as u32)).arg(&(head_dim as u32)).arg(&n)
+                    .launch(launch_cfg).map_err(driver_err)?;
+            }
+            Ok(CudaStorage::BF16(output))
+        }
+        _ => Err(BocchiError::BackendError(format!("reshape_bhsd_to_bshd: unsupported dtype {dtype}")))
     }
-
-    Ok(output)
 }

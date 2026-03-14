@@ -449,6 +449,100 @@ extern "C" __global__ void reshape_bhsd_to_bshd_f32(
     output[i] = input[src_idx];
 }
 
+// ---- f16 reshape kernels ----
+
+extern "C" __global__ void reshape_bshd_to_bhsd_f16(
+    const __half* input,
+    __half* output,
+    unsigned int batch,
+    unsigned int seq_len,
+    unsigned int num_heads,
+    unsigned int head_dim,
+    unsigned int total)
+{
+    unsigned int i = global_idx();
+    if (i >= total) return;
+    unsigned int d  = i % head_dim;
+    unsigned int s  = (i / head_dim) % seq_len;
+    unsigned int bh = i / (seq_len * head_dim);
+    unsigned int b  = bh / num_heads;
+    unsigned int h  = bh % num_heads;
+    unsigned int src_idx = b * (seq_len * num_heads * head_dim)
+                         + s * (num_heads * head_dim)
+                         + h * head_dim
+                         + d;
+    output[i] = input[src_idx];
+}
+
+extern "C" __global__ void reshape_bhsd_to_bshd_f16(
+    const __half* input,
+    __half* output,
+    unsigned int batch,
+    unsigned int seq_len,
+    unsigned int num_heads,
+    unsigned int head_dim,
+    unsigned int total)
+{
+    unsigned int i = global_idx();
+    if (i >= total) return;
+    unsigned int hd = i % (num_heads * head_dim);
+    unsigned int h  = hd / head_dim;
+    unsigned int d  = hd % head_dim;
+    unsigned int s  = (i / (num_heads * head_dim)) % seq_len;
+    unsigned int b  = i / (seq_len * num_heads * head_dim);
+    unsigned int src_idx = (b * num_heads + h) * (seq_len * head_dim)
+                         + s * head_dim
+                         + d;
+    output[i] = input[src_idx];
+}
+
+// ---- bf16 reshape kernels ----
+
+extern "C" __global__ void reshape_bshd_to_bhsd_bf16(
+    const __nv_bfloat16* input,
+    __nv_bfloat16* output,
+    unsigned int batch,
+    unsigned int seq_len,
+    unsigned int num_heads,
+    unsigned int head_dim,
+    unsigned int total)
+{
+    unsigned int i = global_idx();
+    if (i >= total) return;
+    unsigned int d  = i % head_dim;
+    unsigned int s  = (i / head_dim) % seq_len;
+    unsigned int bh = i / (seq_len * head_dim);
+    unsigned int b  = bh / num_heads;
+    unsigned int h  = bh % num_heads;
+    unsigned int src_idx = b * (seq_len * num_heads * head_dim)
+                         + s * (num_heads * head_dim)
+                         + h * head_dim
+                         + d;
+    output[i] = input[src_idx];
+}
+
+extern "C" __global__ void reshape_bhsd_to_bshd_bf16(
+    const __nv_bfloat16* input,
+    __nv_bfloat16* output,
+    unsigned int batch,
+    unsigned int seq_len,
+    unsigned int num_heads,
+    unsigned int head_dim,
+    unsigned int total)
+{
+    unsigned int i = global_idx();
+    if (i >= total) return;
+    unsigned int hd = i % (num_heads * head_dim);
+    unsigned int h  = hd / head_dim;
+    unsigned int d  = hd % head_dim;
+    unsigned int s  = (i / (num_heads * head_dim)) % seq_len;
+    unsigned int b  = i / (seq_len * num_heads * head_dim);
+    unsigned int src_idx = (b * num_heads + h) * (seq_len * head_dim)
+                         + s * head_dim
+                         + d;
+    output[i] = input[src_idx];
+}
+
 // ============================================================
 //  LAYER NORM KERNELS
 //  (input*, weight*, bias*, output*, n_rows, norm_size, eps)
