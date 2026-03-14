@@ -74,6 +74,10 @@ enum Commands {
         /// Device (cpu or cuda:N)
         #[arg(long, default_value = "cpu")]
         device: String,
+
+        /// Data type for inference (f32, f16, bf16)
+        #[arg(long, default_value = "bf16")]
+        dtype: String,
     },
 
     /// Start the HTTP API server
@@ -175,6 +179,7 @@ fn run_generate<B: Backend>(
     cfg_scale: f32,
     seed: Option<u64>,
     scheduler_name: &str,
+    inference_dtype: DType,
 ) {
     // Load model
     eprintln!("Loading model: {model_source}");
@@ -218,6 +223,8 @@ fn run_generate<B: Backend>(
         eprintln!("Seed: {s}");
     }
 
+    eprintln!("Inference dtype: {inference_dtype}");
+
     let params = GenerateParams {
         prompt,
         negative_prompt,
@@ -227,6 +234,7 @@ fn run_generate<B: Backend>(
         seed,
         scheduler: scheduler.as_mut(),
         guidance: &guidance,
+        dtype: inference_dtype,
     };
 
     let image_tensor = match model.generate(params, &backend) {
@@ -265,7 +273,20 @@ fn main() {
             model,
             scheduler,
             device,
+            dtype,
         } => {
+            // Parse dtype
+            let inference_dtype: DType = match dtype.parse() {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+            };
+            if inference_dtype == DType::F32 {
+                bocchi_core::allow_fp32();
+            }
+
             if device == "cpu" {
                 let backend = CpuBackend;
                 run_generate(
@@ -280,6 +301,7 @@ fn main() {
                     cfg_scale,
                     seed,
                     &scheduler,
+                    inference_dtype,
                 );
             } else if device.starts_with("cuda:") {
                 #[cfg(feature = "cuda")]
@@ -311,6 +333,7 @@ fn main() {
                         cfg_scale,
                         seed,
                         &scheduler,
+                        inference_dtype,
                     );
                 }
                 #[cfg(not(feature = "cuda"))]

@@ -84,6 +84,8 @@ pub struct GenerateParams<'a, B: Backend> {
     pub scheduler: &'a mut dyn Scheduler<B>,
     /// Guidance strategy (CFG, etc.).
     pub guidance: &'a GuidanceConfig,
+    /// Inference dtype (bf16, f16, f32).
+    pub dtype: DType,
 }
 
 impl<B: Backend> DiffusionModel<B> {
@@ -134,7 +136,7 @@ impl<B: Backend> DiffusionModel<B> {
         let latent_width = params.width / 8;
         let latent_shape = Shape::new(vec![1, 4, latent_height, latent_width]);
 
-        let latent = Tensor::randn(latent_shape, DType::F32, backend, params.seed)?;
+        let latent = Tensor::randn(latent_shape, params.dtype, backend, params.seed)?;
         let init_sigma = params.scheduler.init_noise_sigma();
         let mut latent = latent.mul_scalar(init_sigma)?;
 
