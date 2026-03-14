@@ -74,9 +74,8 @@ pub fn attention(
     dtype: DType,
 ) -> Result<CudaStorage> {
     // Try cuDNN fused MHA first (no mask support in cuDNN MHA path currently).
-    // The fused path only supports f32 data for now.
-    if mask.is_none() && dtype == DType::F32 {
-        match attention_cudnn_mha(cudnn_handle, stream, q, q_shape, k, k_shape, v, v_shape, cfg) {
+    if mask.is_none() {
+        match attention_cudnn_mha(cudnn_handle, stream, q, q_shape, k, k_shape, v, v_shape, cfg, dtype) {
             Ok(out) => return Ok(out),
             Err(_) => {
                 // Fallback to cuBLAS + softmax path silently.
@@ -110,6 +109,7 @@ fn attention_cudnn_mha(
     v: &CudaStorage,
     v_shape: &Shape,
     cfg: &AttnConfig,
+    dtype: DType,
 ) -> Result<CudaStorage> {
     let q_dims = q_shape.dims();
     let k_dims = k_shape.dims();
@@ -135,6 +135,18 @@ fn attention_cudnn_mha(
 
     let raw_handle = cudnn_handle.raw();
 
+    let cudnn_dtype = match dtype {
+        DType::F32 => cudnn_sys::cudnnDataType_t::CUDNN_DATA_FLOAT,
+        DType::F16 => cudnn_sys::cudnnDataType_t::CUDNN_DATA_HALF,
+        DType::BF16 => cudnn_sys::cudnnDataType_t::CUDNN_DATA_BFLOAT16,
+        _ => return Err(BocchiError::BackendError(format!("cuDNN MHA: unsupported dtype {dtype}"))),
+    };
+    let math_type = if dtype == DType::F32 {
+        cudnn_sys::cudnnMathType_t::CUDNN_DEFAULT_MATH
+    } else {
+        cudnn_sys::cudnnMathType_t::CUDNN_TENSOR_OP_MATH
+    };
+
     unsafe {
         // --- Create Attention Descriptor ---
         let mut attn_desc: cudnn_sys::cudnnAttnDescriptor_t = ptr::null_mut();
@@ -143,18 +155,16 @@ fn attention_cudnn_mha(
             return Err(cudnn_status_err(status, "create attn desc"));
         }
 
-        // attnMode: 0 = no special flags. Use CUDNN_ATTN_QUERYMAP_ALL_TO_ONE
-        // for standard attention where all queries attend to all keys.
-        let attn_mode: c_uint = 0; // CUDNN_ATTN_QUERYMAP_ALL_TO_ONE is the default (0)
+        let attn_mode: c_uint = 0;
 
         let status = cudnn_sys::cudnnSetAttnDescriptor(
             attn_desc,
             attn_mode,
             num_heads,
             scale,
-            cudnn_sys::cudnnDataType_t::CUDNN_DATA_FLOAT,  // dataType
-            cudnn_sys::cudnnDataType_t::CUDNN_DATA_FLOAT,  // computePrec
-            cudnn_sys::cudnnMathType_t::CUDNN_DEFAULT_MATH, // mathType
+            cudnn_dtype,  // dataType: matches input dtype
+            cudnn_sys::cudnnDataType_t::CUDNN_DATA_FLOAT,  // computePrec: always f32
+            math_type,
             ptr::null_mut(), // attnDropoutDesc (no dropout)
             ptr::null_mut(), // postDropoutDesc (no dropout)
             q_size,   // qSize = num_heads * head_dim
@@ -225,7 +235,7 @@ fn attention_cudnn_mha(
                 }
                 let s = cudnn_sys::cudnnSetSeqDataDescriptor(
                     $desc,
-                    cudnn_sys::cudnnDataType_t::CUDNN_DATA_FLOAT,
+                    cudnn_dtype,
                     4, // nbDims
                     $dims.as_ptr(),
                     axes.as_ptr(),
@@ -264,10 +274,9 @@ fn attention_cudnn_mha(
             stream.alloc_zeros::<u8>(1).map_err(driver_err)?
         };
 
-        // Allocate output
+        // Allocate output + get data pointers (dtype-generic via void pointers)
         let out_elems = (batch as usize) * (num_heads as usize)
             * (seq_q as usize) * (head_dim as usize);
-        let mut output = stream.alloc_zeros::<f32>(out_elems).map_err(driver_err)?;
 
         // Device sequence lengths
         let dev_seq_q = stream.memcpy_stod(&seq_lengths_q).map_err(driver_err)?;
@@ -276,71 +285,86 @@ fn attention_cudnn_mha(
         // Window indices: attend to all positions
         let lo_win: Vec<c_int> = vec![0; seq_q as usize];
         let hi_win: Vec<c_int> = if cfg.causal {
-            // Causal: each query position i attends to keys [0, i]
             (0..seq_q).collect()
         } else {
-            // Full attention: attend to all key positions
             vec![seq_k - 1; seq_q as usize]
         };
 
-        // --- Launch cudnnMultiHeadAttnForward ---
-        // Note: Q/K/V data must be in [B, beam=1, S, H*D] layout.
-        // Our input is [B, H, S, D] — we need to reinterpret.
-        // Since cuDNN expects [B, 1, S, H*D] which is the same memory layout
-        // as [B, H, S, D] when viewed contiguously, this works directly.
-        let q_ptr = q.as_f32().device_ptr(stream).0 as *const c_void;
-        let k_ptr = k.as_f32().device_ptr(stream).0 as *const c_void;
-        let v_ptr = v.as_f32().device_ptr(stream).0 as *const c_void;
-
-        let status = cudnn_sys::cudnnMultiHeadAttnForward(
-            raw_handle,
-            attn_desc,
-            -1, // currIdx = -1 means process all time steps at once
-            lo_win.as_ptr(),
-            hi_win.as_ptr(),
-            dev_seq_q.device_ptr(stream).0 as *const c_int,
-            dev_seq_k.device_ptr(stream).0 as *const c_int,
-            q_desc,
-            q_ptr,
-            ptr::null(), // residuals (no residual connection)
-            k_desc,
-            k_ptr,
-            v_desc,
-            v_ptr,
-            o_desc,
-            output.device_ptr_mut(stream).0 as *mut c_void,
-            if weight_size > 0 { weight_size } else { 0 },
-            if weight_size > 0 {
-                weights.device_ptr(stream).0 as *const c_void
-            } else {
-                ptr::null()
-            },
-            if workspace_size > 0 { workspace_size } else { 0 },
-            if workspace_size > 0 {
-                workspace.device_ptr_mut(stream).0 as *mut c_void
-            } else {
-                ptr::null_mut()
-            },
-            if reserve_size > 0 { reserve_size } else { 0 },
-            if reserve_size > 0 {
-                reserve.device_ptr_mut(stream).0 as *mut c_void
-            } else {
-                ptr::null_mut()
-            },
-        );
-
-        // Clean up descriptors
-        cudnn_sys::cudnnDestroySeqDataDescriptor(q_desc);
-        cudnn_sys::cudnnDestroySeqDataDescriptor(k_desc);
-        cudnn_sys::cudnnDestroySeqDataDescriptor(v_desc);
-        cudnn_sys::cudnnDestroySeqDataDescriptor(o_desc);
-        cudnn_sys::cudnnDestroyAttnDescriptor(attn_desc);
-
-        if status != cudnn_sys::cudnnStatus_t::CUDNN_STATUS_SUCCESS {
-            return Err(cudnn_status_err(status, "forward"));
+        // Extract input pointers as void* (works for any dtype)
+        let q_ptr: *const c_void;
+        let k_ptr: *const c_void;
+        let v_ptr: *const c_void;
+        match dtype {
+            DType::F32 => {
+                q_ptr = q.as_f32().device_ptr(stream).0 as *const c_void;
+                k_ptr = k.as_f32().device_ptr(stream).0 as *const c_void;
+                v_ptr = v.as_f32().device_ptr(stream).0 as *const c_void;
+            }
+            DType::F16 => {
+                q_ptr = q.as_f16().device_ptr(stream).0 as *const c_void;
+                k_ptr = k.as_f16().device_ptr(stream).0 as *const c_void;
+                v_ptr = v.as_f16().device_ptr(stream).0 as *const c_void;
+            }
+            DType::BF16 => {
+                q_ptr = q.as_bf16().device_ptr(stream).0 as *const c_void;
+                k_ptr = k.as_bf16().device_ptr(stream).0 as *const c_void;
+                v_ptr = v.as_bf16().device_ptr(stream).0 as *const c_void;
+            }
+            _ => {
+                cudnn_sys::cudnnDestroyAttnDescriptor(attn_desc);
+                return Err(BocchiError::BackendError(format!("cuDNN MHA: unsupported dtype {dtype}")));
+            }
         }
 
-        Ok(CudaStorage::F32(output))
+        // Allocate output in the correct dtype and launch
+        macro_rules! run_mha {
+            ($alloc_ty:ty, $storage_variant:ident) => {{
+                let mut output = stream.alloc_zeros::<$alloc_ty>(out_elems).map_err(driver_err)?;
+                let status = cudnn_sys::cudnnMultiHeadAttnForward(
+                    raw_handle,
+                    attn_desc,
+                    -1,
+                    lo_win.as_ptr(),
+                    hi_win.as_ptr(),
+                    dev_seq_q.device_ptr(stream).0 as *const c_int,
+                    dev_seq_k.device_ptr(stream).0 as *const c_int,
+                    q_desc, q_ptr,
+                    ptr::null(),
+                    k_desc, k_ptr,
+                    v_desc, v_ptr,
+                    o_desc, output.device_ptr_mut(stream).0 as *mut c_void,
+                    if weight_size > 0 { weight_size } else { 0 },
+                    if weight_size > 0 { weights.device_ptr(stream).0 as *const c_void } else { ptr::null() },
+                    if workspace_size > 0 { workspace_size } else { 0 },
+                    if workspace_size > 0 { workspace.device_ptr_mut(stream).0 as *mut c_void } else { ptr::null_mut() },
+                    if reserve_size > 0 { reserve_size } else { 0 },
+                    if reserve_size > 0 { reserve.device_ptr_mut(stream).0 as *mut c_void } else { ptr::null_mut() },
+                );
+                cudnn_sys::cudnnDestroySeqDataDescriptor(q_desc);
+                cudnn_sys::cudnnDestroySeqDataDescriptor(k_desc);
+                cudnn_sys::cudnnDestroySeqDataDescriptor(v_desc);
+                cudnn_sys::cudnnDestroySeqDataDescriptor(o_desc);
+                cudnn_sys::cudnnDestroyAttnDescriptor(attn_desc);
+                if status != cudnn_sys::cudnnStatus_t::CUDNN_STATUS_SUCCESS {
+                    return Err(cudnn_status_err(status, "forward"));
+                }
+                Ok(CudaStorage::$storage_variant(output))
+            }};
+        }
+
+        match dtype {
+            DType::F32 => run_mha!(f32, F32),
+            DType::F16 => run_mha!(half::f16, F16),
+            DType::BF16 => run_mha!(half::bf16, BF16),
+            _ => {
+                cudnn_sys::cudnnDestroySeqDataDescriptor(q_desc);
+                cudnn_sys::cudnnDestroySeqDataDescriptor(k_desc);
+                cudnn_sys::cudnnDestroySeqDataDescriptor(v_desc);
+                cudnn_sys::cudnnDestroySeqDataDescriptor(o_desc);
+                cudnn_sys::cudnnDestroyAttnDescriptor(attn_desc);
+                Err(BocchiError::BackendError(format!("cuDNN MHA: unsupported dtype {dtype}")))
+            }
+        }
     }
 }
 
