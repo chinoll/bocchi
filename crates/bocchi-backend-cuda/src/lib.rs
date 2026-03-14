@@ -179,7 +179,10 @@ impl Backend for CudaBackend {
         src_dtype: DType,
         dst_dtype: DType,
     ) -> Result<Self::Storage> {
-        memory::cast(&self.stream, storage, src_dtype, dst_dtype)
+        if src_dtype == dst_dtype {
+            return memory::clone_storage(&self.stream, storage);
+        }
+        elementwise::cast_device(&self.module, &self.stream, storage, src_dtype, dst_dtype)
     }
 
     // ----- Data transfer ----------------------------------------------------

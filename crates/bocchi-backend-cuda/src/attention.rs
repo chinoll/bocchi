@@ -378,15 +378,13 @@ fn attention_cublas_softmax(
     cfg: &AttnConfig,
     dtype: DType,
 ) -> Result<CudaStorage> {
-    // For bf16/f16 inputs, cast to f32 and run attention in f32.
-    // The cast uses a host round-trip which is acceptable for typical
-    // attention sizes (seq <= 4096, hidden <= 1280).
+    // For bf16/f16 inputs, cast to f32 using device-side kernel (no host round-trip).
     let (q_f32, k_f32, v_f32);
     let (q_work, k_work, v_work): (&CudaStorage, &CudaStorage, &CudaStorage);
     if dtype != DType::F32 {
-        q_f32 = crate::memory::cast(stream, q, dtype, DType::F32)?;
-        k_f32 = crate::memory::cast(stream, k, dtype, DType::F32)?;
-        v_f32 = crate::memory::cast(stream, v, dtype, DType::F32)?;
+        q_f32 = crate::elementwise::cast_device(module, stream, q, dtype, DType::F32)?;
+        k_f32 = crate::elementwise::cast_device(module, stream, k, dtype, DType::F32)?;
+        v_f32 = crate::elementwise::cast_device(module, stream, v, dtype, DType::F32)?;
         q_work = &q_f32;
         k_work = &k_f32;
         v_work = &v_f32;
@@ -667,9 +665,9 @@ fn attention_cublas_softmax(
         CudaStorage::F32(output)
     };
 
-    // Cast back to original dtype if input was bf16/f16
+    // Cast back to original dtype if input was bf16/f16 (device-side, no host round-trip)
     if dtype != DType::F32 {
-        crate::memory::cast(stream, &f32_result, DType::F32, dtype)
+        crate::elementwise::cast_device(module, stream, &f32_result, DType::F32, dtype)
     } else {
         Ok(f32_result)
     }

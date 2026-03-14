@@ -299,6 +299,118 @@ impl_scalar!(add_scalar, "add_scalar");
 impl_scalar!(mul_scalar, "mul_scalar");
 
 // ---------------------------------------------------------------------------
+// Device-side dtype cast
+// ---------------------------------------------------------------------------
+
+/// Device-side dtype cast using CUDA kernel (no host round-trip).
+pub fn cast_device(
+    module: &Arc<CudaModule>,
+    stream: &Arc<CudaStream>,
+    storage: &CudaStorage,
+    src_dtype: DType,
+    dst_dtype: DType,
+) -> Result<CudaStorage> {
+    if src_dtype == dst_dtype {
+        return crate::memory::clone_storage(stream, storage);
+    }
+
+    let n = storage.len() as u32;
+    let kernel_name = format!("cast_{}_to_{}", dtype_suffix(src_dtype), dtype_suffix(dst_dtype));
+    let func = module.load_function(&kernel_name).map_err(driver_err)?;
+    let cfg = launch_cfg(n);
+
+    match (src_dtype, dst_dtype) {
+        (DType::F32, DType::BF16) => {
+            let input = storage.as_f32();
+            let mut output = stream.alloc_zeros::<half::bf16>(n as usize).map_err(driver_err)?;
+            unsafe {
+                stream
+                    .launch_builder(&func)
+                    .arg(input)
+                    .arg(&mut output)
+                    .arg(&n)
+                    .launch(cfg)
+                    .map_err(driver_err)?;
+            }
+            Ok(CudaStorage::BF16(output))
+        }
+        (DType::BF16, DType::F32) => {
+            let input = storage.as_bf16();
+            let mut output = stream.alloc_zeros::<f32>(n as usize).map_err(driver_err)?;
+            unsafe {
+                stream
+                    .launch_builder(&func)
+                    .arg(input)
+                    .arg(&mut output)
+                    .arg(&n)
+                    .launch(cfg)
+                    .map_err(driver_err)?;
+            }
+            Ok(CudaStorage::F32(output))
+        }
+        (DType::F32, DType::F16) => {
+            let input = storage.as_f32();
+            let mut output = stream.alloc_zeros::<half::f16>(n as usize).map_err(driver_err)?;
+            unsafe {
+                stream
+                    .launch_builder(&func)
+                    .arg(input)
+                    .arg(&mut output)
+                    .arg(&n)
+                    .launch(cfg)
+                    .map_err(driver_err)?;
+            }
+            Ok(CudaStorage::F16(output))
+        }
+        (DType::F16, DType::F32) => {
+            let input = storage.as_f16();
+            let mut output = stream.alloc_zeros::<f32>(n as usize).map_err(driver_err)?;
+            unsafe {
+                stream
+                    .launch_builder(&func)
+                    .arg(input)
+                    .arg(&mut output)
+                    .arg(&n)
+                    .launch(cfg)
+                    .map_err(driver_err)?;
+            }
+            Ok(CudaStorage::F32(output))
+        }
+        (DType::F16, DType::BF16) => {
+            let input = storage.as_f16();
+            let mut output = stream.alloc_zeros::<half::bf16>(n as usize).map_err(driver_err)?;
+            unsafe {
+                stream
+                    .launch_builder(&func)
+                    .arg(input)
+                    .arg(&mut output)
+                    .arg(&n)
+                    .launch(cfg)
+                    .map_err(driver_err)?;
+            }
+            Ok(CudaStorage::BF16(output))
+        }
+        (DType::BF16, DType::F16) => {
+            let input = storage.as_bf16();
+            let mut output = stream.alloc_zeros::<half::f16>(n as usize).map_err(driver_err)?;
+            unsafe {
+                stream
+                    .launch_builder(&func)
+                    .arg(input)
+                    .arg(&mut output)
+                    .arg(&n)
+                    .launch(cfg)
+                    .map_err(driver_err)?;
+            }
+            Ok(CudaStorage::F16(output))
+        }
+        _ => Err(BocchiError::BackendError(format!(
+            "cast: unsupported conversion {src_dtype} -> {dst_dtype}"
+        ))),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Reduce: sum along a dimension
 // ---------------------------------------------------------------------------
 

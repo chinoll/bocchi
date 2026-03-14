@@ -731,4 +731,47 @@ extern "C" __global__ void group_norm_bf16(
         }
     }
 }
+
+// ============================================================
+//  DTYPE CAST KERNELS  (input*, output*, n)
+//
+//  Device-side casts between f32, f16, and bf16 to avoid
+//  GPU -> CPU -> GPU round-trips.
+// ============================================================
+
+// f32 -> bf16
+extern "C" __global__ void cast_f32_to_bf16(const float* input, __nv_bfloat16* output, unsigned int n) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) output[i] = __float2bfloat16(input[i]);
+}
+
+// bf16 -> f32
+extern "C" __global__ void cast_bf16_to_f32(const __nv_bfloat16* input, float* output, unsigned int n) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) output[i] = __bfloat162float(input[i]);
+}
+
+// f32 -> f16
+extern "C" __global__ void cast_f32_to_f16(const float* input, __half* output, unsigned int n) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) output[i] = __float2half(input[i]);
+}
+
+// f16 -> f32
+extern "C" __global__ void cast_f16_to_f32(const __half* input, float* output, unsigned int n) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) output[i] = __half2float(input[i]);
+}
+
+// f16 -> bf16
+extern "C" __global__ void cast_f16_to_bf16(const __half* input, __nv_bfloat16* output, unsigned int n) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) output[i] = __float2bfloat16(__half2float(input[i]));
+}
+
+// bf16 -> f16
+extern "C" __global__ void cast_bf16_to_f16(const __nv_bfloat16* input, __half* output, unsigned int n) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) output[i] = __float2half(__bfloat162float(input[i]));
+}
 "#;
