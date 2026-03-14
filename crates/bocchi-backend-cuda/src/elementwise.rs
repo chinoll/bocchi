@@ -710,13 +710,115 @@ pub fn transpose(
 }
 
 // ---------------------------------------------------------------------------
-// Cat -- concatenate along a dimension
+// Cat -- concatenate along a dimension (GPU-side kernel)
 // ---------------------------------------------------------------------------
 
-/// Concatenate multiple storages along `dim`.
-/// Uses a host round-trip for all dtypes. For f16/bf16, data is downloaded
-/// to f32, concatenated on CPU, then re-uploaded in the original dtype.
+/// Concatenate two storages along `dim` using the `cat_2` GPU kernel.
+fn cat_two(
+    module: &Arc<CudaModule>,
+    stream: &Arc<CudaStream>,
+    a: &CudaStorage,
+    a_shape: &Shape,
+    b: &CudaStorage,
+    b_shape: &Shape,
+    dim: usize,
+    dtype: DType,
+) -> Result<CudaStorage> {
+    let dims_a = a_shape.dims();
+    let dims_b = b_shape.dims();
+
+    let outer: usize = dims_a[..dim].iter().product();
+    let a_dim = dims_a[dim];
+    let b_dim = dims_b[dim];
+    let inner: usize = dims_a[dim + 1..].iter().product();
+    let total = outer * (a_dim + b_dim) * inner;
+
+    let kernel_name = format!("cat_2_{}", dtype_suffix(dtype));
+    let func = module.load_function(&kernel_name).map_err(driver_err)?;
+    let cfg = launch_cfg(total as u32);
+
+    let outer_u = outer as u32;
+    let a_dim_u = a_dim as u32;
+    let b_dim_u = b_dim as u32;
+    let inner_u = inner as u32;
+    let total_u = total as u32;
+
+    match dtype {
+        DType::F32 => {
+            let a_data = a.as_f32();
+            let b_data = b.as_f32();
+            let mut output = stream.alloc_zeros::<f32>(total).map_err(driver_err)?;
+            unsafe {
+                stream
+                    .launch_builder(&func)
+                    .arg(a_data)
+                    .arg(b_data)
+                    .arg(&mut output)
+                    .arg(&outer_u)
+                    .arg(&a_dim_u)
+                    .arg(&b_dim_u)
+                    .arg(&inner_u)
+                    .arg(&total_u)
+                    .launch(cfg)
+                    .map_err(driver_err)?;
+            }
+            Ok(CudaStorage::F32(output))
+        }
+        DType::F16 => {
+            let a_data = a.as_f16();
+            let b_data = b.as_f16();
+            let mut output = stream
+                .alloc_zeros::<half::f16>(total)
+                .map_err(driver_err)?;
+            unsafe {
+                stream
+                    .launch_builder(&func)
+                    .arg(a_data)
+                    .arg(b_data)
+                    .arg(&mut output)
+                    .arg(&outer_u)
+                    .arg(&a_dim_u)
+                    .arg(&b_dim_u)
+                    .arg(&inner_u)
+                    .arg(&total_u)
+                    .launch(cfg)
+                    .map_err(driver_err)?;
+            }
+            Ok(CudaStorage::F16(output))
+        }
+        DType::BF16 => {
+            let a_data = a.as_bf16();
+            let b_data = b.as_bf16();
+            let mut output = stream
+                .alloc_zeros::<half::bf16>(total)
+                .map_err(driver_err)?;
+            unsafe {
+                stream
+                    .launch_builder(&func)
+                    .arg(a_data)
+                    .arg(b_data)
+                    .arg(&mut output)
+                    .arg(&outer_u)
+                    .arg(&a_dim_u)
+                    .arg(&b_dim_u)
+                    .arg(&inner_u)
+                    .arg(&total_u)
+                    .launch(cfg)
+                    .map_err(driver_err)?;
+            }
+            Ok(CudaStorage::BF16(output))
+        }
+        other => Err(BocchiError::BackendError(format!(
+            "unsupported dtype for cat_2: {other}"
+        ))),
+    }
+}
+
+/// Concatenate multiple storages along `dim` using GPU-side kernels.
+/// For 2 inputs, uses a single `cat_2` kernel launch.
+/// For N>2 inputs, chains pairwise `cat_2` calls.
 pub fn cat(
+    module: &Arc<CudaModule>,
     stream: &Arc<CudaStream>,
     storages: &[&CudaStorage],
     shapes: &[&Shape],
@@ -734,49 +836,39 @@ pub fn cat(
         )));
     }
 
-    // Compute output shape
-    let mut out_dims = shapes[0].dims().to_vec();
-    let mut total_dim = 0usize;
-    for s in shapes {
-        total_dim += s.dims()[dim];
-    }
-    out_dims[dim] = total_dim;
-    let out_total: usize = out_dims.iter().product();
-
-    // Host round-trip: download all as f32
-    let mut all_data: Vec<Vec<f32>> = Vec::with_capacity(storages.len());
-    for s in storages {
-        all_data.push(crate::memory::to_host_f32(stream, s)?);
+    if storages.len() == 1 {
+        return crate::memory::clone_storage(stream, storages[0]);
     }
 
-    let outer: usize = shapes[0].dims()[..dim].iter().product();
-    let inner: usize = shapes[0].dims()[dim + 1..].iter().product();
-
-    let mut out = vec![0.0f32; out_total];
-
-    let mut dst_offset = 0usize;
-    for o in 0..outer {
-        for (t, s) in shapes.iter().enumerate() {
-            let chunk_dim = s.dims()[dim];
-            let chunk_len = chunk_dim * inner;
-            let src_outer_stride: usize = s.dims()[dim..].iter().product();
-            let src_start = o * src_outer_stride;
-            out[dst_offset..dst_offset + chunk_len]
-                .copy_from_slice(&all_data[t][src_start..src_start + chunk_len]);
-            dst_offset += chunk_len;
-        }
+    // For 2 inputs (most common case): single kernel launch
+    if storages.len() == 2 {
+        return cat_two(module, stream, storages[0], shapes[0], storages[1], shapes[1], dim, dtype);
     }
 
-    upload_f32_as_dtype(stream, &out, dtype)
+    // For N>2 inputs: chain pairwise cat_2 calls
+    let mut acc_storage = cat_two(module, stream, storages[0], shapes[0], storages[1], shapes[1], dim, dtype)?;
+    let mut acc_dims = shapes[0].dims().to_vec();
+    acc_dims[dim] = shapes[0].dims()[dim] + shapes[1].dims()[dim];
+    let mut acc_shape = Shape::new(acc_dims);
+
+    for i in 2..storages.len() {
+        let new_storage = cat_two(module, stream, &acc_storage, &acc_shape, storages[i], shapes[i], dim, dtype)?;
+        let mut new_dims = acc_shape.dims().to_vec();
+        new_dims[dim] += shapes[i].dims()[dim];
+        acc_shape = Shape::new(new_dims);
+        acc_storage = new_storage;
+    }
+
+    Ok(acc_storage)
 }
 
 // ---------------------------------------------------------------------------
-// Chunk -- split along a dimension
+// Chunk -- split along a dimension (GPU-side kernel)
 // ---------------------------------------------------------------------------
 
-/// Split storage into `chunks` pieces along `dim`.
-/// Uses a host round-trip for all dtypes.
+/// Split storage into `chunks` pieces along `dim` using the `slice` GPU kernel.
 pub fn chunk(
+    module: &Arc<CudaModule>,
     stream: &Arc<CudaStream>,
     storage: &CudaStorage,
     shape: &Shape,
@@ -794,10 +886,12 @@ pub fn chunk(
     let dim_size = dims[dim];
     let chunk_size = (dim_size + chunks - 1) / chunks;
 
-    // Host round-trip
-    let data = crate::memory::to_host_f32(stream, storage)?;
     let outer: usize = dims[..dim].iter().product();
     let inner: usize = dims[dim + 1..].iter().product();
+    let src_dim = dim_size;
+
+    let kernel_name = format!("slice_{}", dtype_suffix(dtype));
+    let func = module.load_function(&kernel_name).map_err(driver_err)?;
 
     let mut results = Vec::new();
     let mut offset = 0usize;
@@ -812,18 +906,86 @@ pub fn chunk(
             break;
         }
 
-        let chunk_total = outer * this_chunk * inner;
-        let mut chunk_data = vec![0.0f32; chunk_total];
+        let total = outer * this_chunk * inner;
+        let cfg = launch_cfg(total as u32);
 
-        for o in 0..outer {
-            let src_start = o * dim_size * inner + offset * inner;
-            let dst_start = o * this_chunk * inner;
-            let len = this_chunk * inner;
-            chunk_data[dst_start..dst_start + len]
-                .copy_from_slice(&data[src_start..src_start + len]);
-        }
+        let outer_u = outer as u32;
+        let src_dim_u = src_dim as u32;
+        let chunk_u = this_chunk as u32;
+        let offset_u = offset as u32;
+        let inner_u = inner as u32;
+        let total_u = total as u32;
 
-        results.push(upload_f32_as_dtype(stream, &chunk_data, dtype)?);
+        let chunk_storage = match dtype {
+            DType::F32 => {
+                let input = storage.as_f32();
+                let mut output = stream.alloc_zeros::<f32>(total).map_err(driver_err)?;
+                unsafe {
+                    stream
+                        .launch_builder(&func)
+                        .arg(input)
+                        .arg(&mut output)
+                        .arg(&outer_u)
+                        .arg(&src_dim_u)
+                        .arg(&chunk_u)
+                        .arg(&offset_u)
+                        .arg(&inner_u)
+                        .arg(&total_u)
+                        .launch(cfg)
+                        .map_err(driver_err)?;
+                }
+                CudaStorage::F32(output)
+            }
+            DType::F16 => {
+                let input = storage.as_f16();
+                let mut output = stream
+                    .alloc_zeros::<half::f16>(total)
+                    .map_err(driver_err)?;
+                unsafe {
+                    stream
+                        .launch_builder(&func)
+                        .arg(input)
+                        .arg(&mut output)
+                        .arg(&outer_u)
+                        .arg(&src_dim_u)
+                        .arg(&chunk_u)
+                        .arg(&offset_u)
+                        .arg(&inner_u)
+                        .arg(&total_u)
+                        .launch(cfg)
+                        .map_err(driver_err)?;
+                }
+                CudaStorage::F16(output)
+            }
+            DType::BF16 => {
+                let input = storage.as_bf16();
+                let mut output = stream
+                    .alloc_zeros::<half::bf16>(total)
+                    .map_err(driver_err)?;
+                unsafe {
+                    stream
+                        .launch_builder(&func)
+                        .arg(input)
+                        .arg(&mut output)
+                        .arg(&outer_u)
+                        .arg(&src_dim_u)
+                        .arg(&chunk_u)
+                        .arg(&offset_u)
+                        .arg(&inner_u)
+                        .arg(&total_u)
+                        .launch(cfg)
+                        .map_err(driver_err)?;
+                }
+                CudaStorage::BF16(output)
+            }
+            other => {
+                return Err(BocchiError::BackendError(format!(
+                    "unsupported dtype for slice: {other}"
+                )));
+            }
+        };
+
+        results.push(chunk_storage);
         offset += this_chunk;
     }
 

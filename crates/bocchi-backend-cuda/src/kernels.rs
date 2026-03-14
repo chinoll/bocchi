@@ -839,4 +839,129 @@ extern "C" __global__ void upsample_nearest2x_bf16(
     unsigned int src_idx = batch * (c * h * w) + ch * (h * w) + sy * w + sx;
     output[i] = input[src_idx];
 }
+
+// ============================================================
+//  CAT (CONCATENATION) KERNELS
+//  Concatenate two tensors along an arbitrary dimension.
+//
+//  Parameters:
+//    a, b      - input tensors
+//    output    - output tensor
+//    outer     - product of dims before the cat dimension
+//    a_dim     - size of cat dimension in tensor a
+//    b_dim     - size of cat dimension in tensor b
+//    inner     - product of dims after the cat dimension
+//    total     - total output elements = outer * (a_dim + b_dim) * inner
+// ============================================================
+
+extern "C" __global__ void cat_2_f32(
+    const float* a, const float* b, float* output,
+    unsigned int outer, unsigned int a_dim, unsigned int b_dim, unsigned int inner,
+    unsigned int total)
+{
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    unsigned int cat_dim = a_dim + b_dim;
+    unsigned int inner_idx = i % inner;
+    unsigned int dim_idx = (i / inner) % cat_dim;
+    unsigned int outer_idx = i / (cat_dim * inner);
+    if (dim_idx < a_dim) {
+        output[i] = a[outer_idx * a_dim * inner + dim_idx * inner + inner_idx];
+    } else {
+        output[i] = b[outer_idx * b_dim * inner + (dim_idx - a_dim) * inner + inner_idx];
+    }
+}
+
+extern "C" __global__ void cat_2_f16(
+    const __half* a, const __half* b, __half* output,
+    unsigned int outer, unsigned int a_dim, unsigned int b_dim, unsigned int inner,
+    unsigned int total)
+{
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    unsigned int cat_dim = a_dim + b_dim;
+    unsigned int inner_idx = i % inner;
+    unsigned int dim_idx = (i / inner) % cat_dim;
+    unsigned int outer_idx = i / (cat_dim * inner);
+    if (dim_idx < a_dim) {
+        output[i] = a[outer_idx * a_dim * inner + dim_idx * inner + inner_idx];
+    } else {
+        output[i] = b[outer_idx * b_dim * inner + (dim_idx - a_dim) * inner + inner_idx];
+    }
+}
+
+extern "C" __global__ void cat_2_bf16(
+    const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* output,
+    unsigned int outer, unsigned int a_dim, unsigned int b_dim, unsigned int inner,
+    unsigned int total)
+{
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    unsigned int cat_dim = a_dim + b_dim;
+    unsigned int inner_idx = i % inner;
+    unsigned int dim_idx = (i / inner) % cat_dim;
+    unsigned int outer_idx = i / (cat_dim * inner);
+    if (dim_idx < a_dim) {
+        output[i] = a[outer_idx * a_dim * inner + dim_idx * inner + inner_idx];
+    } else {
+        output[i] = b[outer_idx * b_dim * inner + (dim_idx - a_dim) * inner + inner_idx];
+    }
+}
+
+// ============================================================
+//  SLICE (CHUNK) KERNELS
+//  Extract a contiguous slice along a dimension.
+//
+//  Parameters:
+//    input      - source tensor
+//    output     - destination tensor
+//    outer      - product of dims before the slice dimension
+//    src_dim    - full size of the slice dimension in the source
+//    chunk_size - size of the slice to extract
+//    offset     - starting offset in the slice dimension
+//    inner      - product of dims after the slice dimension
+//    total      - total output elements = outer * chunk_size * inner
+// ============================================================
+
+extern "C" __global__ void slice_f32(
+    const float* input, float* output,
+    unsigned int outer, unsigned int src_dim, unsigned int chunk_size, unsigned int offset,
+    unsigned int inner, unsigned int total)
+{
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    unsigned int inner_idx = i % inner;
+    unsigned int dim_idx = (i / inner) % chunk_size;
+    unsigned int outer_idx = i / (chunk_size * inner);
+    unsigned int src_idx = outer_idx * src_dim * inner + (dim_idx + offset) * inner + inner_idx;
+    output[i] = input[src_idx];
+}
+
+extern "C" __global__ void slice_f16(
+    const __half* input, __half* output,
+    unsigned int outer, unsigned int src_dim, unsigned int chunk_size, unsigned int offset,
+    unsigned int inner, unsigned int total)
+{
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    unsigned int inner_idx = i % inner;
+    unsigned int dim_idx = (i / inner) % chunk_size;
+    unsigned int outer_idx = i / (chunk_size * inner);
+    unsigned int src_idx = outer_idx * src_dim * inner + (dim_idx + offset) * inner + inner_idx;
+    output[i] = input[src_idx];
+}
+
+extern "C" __global__ void slice_bf16(
+    const __nv_bfloat16* input, __nv_bfloat16* output,
+    unsigned int outer, unsigned int src_dim, unsigned int chunk_size, unsigned int offset,
+    unsigned int inner, unsigned int total)
+{
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    unsigned int inner_idx = i % inner;
+    unsigned int dim_idx = (i / inner) % chunk_size;
+    unsigned int outer_idx = i / (chunk_size * inner);
+    unsigned int src_idx = outer_idx * src_dim * inner + (dim_idx + offset) * inner + inner_idx;
+    output[i] = input[src_idx];
+}
 "#;

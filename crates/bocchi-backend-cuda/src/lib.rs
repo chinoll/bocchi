@@ -407,7 +407,7 @@ impl Backend for CudaBackend {
         dim: usize,
         dtype: DType,
     ) -> Result<Self::Storage> {
-        elementwise::cat(&self.stream, storages, shapes, dim, dtype)
+        elementwise::cat(&self.module, &self.stream, storages, shapes, dim, dtype)
     }
 
     fn chunk(
@@ -418,7 +418,7 @@ impl Backend for CudaBackend {
         dim: usize,
         dtype: DType,
     ) -> Result<Vec<Self::Storage>> {
-        elementwise::chunk(&self.stream, storage, shape, chunks, dim, dtype)
+        elementwise::chunk(&self.module, &self.stream, storage, shape, chunks, dim, dtype)
     }
 
     fn upsample_nearest2x(&self, input: &Self::Storage, shape: &Shape, dtype: DType) -> Result<Self::Storage> {
