@@ -357,6 +357,7 @@ impl Backend for CudaBackend {
         dtype: DType,
     ) -> Result<Self::Storage> {
         conv::conv2d(
+            &self.cudnn,
             &self.stream,
             input,
             input_shape,
