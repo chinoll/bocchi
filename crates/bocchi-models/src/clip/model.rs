@@ -4,7 +4,7 @@
 //! to convert text prompts into conditioning embeddings.
 
 use bocchi_core::nn::{LayerNorm, Linear, Module};
-use bocchi_core::{AttnConfig, Backend, Result, Shape, Tensor};
+use bocchi_core::{AttnConfig, Backend, DType, Result, Shape, Tensor};
 use bocchi_core::weights::SafeTensorsLoader;
 
 // ---------------------------------------------------------------------------
@@ -382,12 +382,13 @@ impl<B: Backend> ClipTextModel<B> {
         loader: &SafeTensorsLoader,
         config: ClipConfig,
         backend: &B,
+        target_dtype: Option<DType>,
     ) -> Result<Self> {
         let h = config.hidden_size;
 
         // Helper closures for loading tensors.
         let load = |name: &str| -> Result<Tensor<B>> {
-            let (storage, shape, dtype) = loader.load_tensor::<B>(name, backend)?;
+            let (storage, shape, dtype) = loader.load_tensor_as::<B>(name, backend, target_dtype)?;
             Ok(Tensor::from_storage(storage, shape, dtype, backend))
         };
 

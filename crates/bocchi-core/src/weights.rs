@@ -32,6 +32,19 @@ impl SafeTensorsLoader {
         name: &str,
         backend: &B,
     ) -> Result<(B::Storage, Shape, DType)> {
+        self.load_tensor_as(name, backend, None)
+    }
+
+    /// Load a tensor by name, optionally casting to a target dtype.
+    ///
+    /// If `target_dtype` is `Some(dt)` and differs from the stored dtype,
+    /// the tensor is cast on the backend after uploading.
+    pub fn load_tensor_as<B: Backend>(
+        &self,
+        name: &str,
+        backend: &B,
+        target_dtype: Option<DType>,
+    ) -> Result<(B::Storage, Shape, DType)> {
         let st = SafeTensors::deserialize(&self.data)
             .map_err(|e| BocchiError::WeightError(format!("{e}")))?;
 
@@ -40,10 +53,10 @@ impl SafeTensorsLoader {
             .map_err(|e| BocchiError::WeightError(format!("Tensor '{name}' not found: {e}")))?;
 
         let shape = Shape::new(tensor.shape().to_vec());
-        let dtype = convert_dtype(tensor.dtype())?;
+        let src_dtype = convert_dtype(tensor.dtype())?;
         let raw_data = tensor.data();
 
-        let storage = match dtype {
+        let storage = match src_dtype {
             DType::F32 => {
                 let floats = bytemuck_cast_slice::<f32>(raw_data);
                 backend.from_slice_f32(&floats, &shape)?
@@ -58,12 +71,20 @@ impl SafeTensorsLoader {
             }
             _ => {
                 return Err(BocchiError::WeightError(format!(
-                    "Unsupported dtype {dtype:?} for loading"
+                    "Unsupported dtype {dtype:?} for loading", dtype = src_dtype
                 )))
             }
         };
 
-        Ok((storage, shape, dtype))
+        // Cast to target dtype if requested and different from source
+        if let Some(target) = target_dtype {
+            if target != src_dtype {
+                let casted = backend.cast(&storage, src_dtype, target)?;
+                return Ok((casted, shape, target));
+            }
+        }
+
+        Ok((storage, shape, src_dtype))
     }
 }
 

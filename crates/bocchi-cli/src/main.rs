@@ -184,9 +184,9 @@ fn run_generate<B: Backend>(
     // Load model
     eprintln!("Loading model: {model_source}");
     let diffusion_model = if is_local_path(model_source) {
-        DiffusionModel::from_local(Path::new(model_source), &backend)
+        DiffusionModel::from_local_with_dtype(Path::new(model_source), &backend, Some(inference_dtype))
     } else {
-        DiffusionModel::from_pretrained(model_source, &backend)
+        DiffusionModel::from_pretrained_with_dtype(model_source, &backend, Some(inference_dtype))
     };
 
     let model = match diffusion_model {

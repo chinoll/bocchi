@@ -494,9 +494,14 @@ impl<B: Backend> VaeDecoder<B> {
     ///
     /// Expects the standard SD1.5 VAE weight naming convention with prefixes
     /// like `decoder.conv_in.weight`, `post_quant_conv.weight`, etc.
-    pub fn from_safetensors(path: &Path, backend: &B, config: VaeConfig) -> Result<Self> {
+    pub fn from_safetensors(
+        path: &Path,
+        backend: &B,
+        config: VaeConfig,
+        target_dtype: Option<DType>,
+    ) -> Result<Self> {
         let loader = SafeTensorsLoader::open(path)?;
-        Self::from_loader(&loader, backend, config)
+        Self::from_loader(&loader, backend, config, target_dtype)
     }
 
     /// Load a VAE decoder from an already-opened `SafeTensorsLoader`.
@@ -504,10 +509,11 @@ impl<B: Backend> VaeDecoder<B> {
         loader: &SafeTensorsLoader,
         backend: &B,
         config: VaeConfig,
+        target_dtype: Option<DType>,
     ) -> Result<Self> {
         // Helper to load a tensor by name
         let load = |name: &str| -> Result<Tensor<B>> {
-            let (storage, shape, dtype) = loader.load_tensor::<B>(name, backend)?;
+            let (storage, shape, dtype) = loader.load_tensor_as::<B>(name, backend, target_dtype)?;
             Ok(Tensor::from_storage(storage, shape, dtype, backend))
         };
 

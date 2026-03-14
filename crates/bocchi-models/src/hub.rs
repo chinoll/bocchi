@@ -10,7 +10,7 @@ use serde::Deserialize;
 use tracing::info;
 
 use bocchi_core::weights::SafeTensorsLoader;
-use bocchi_core::{Backend, BocchiError, Result};
+use bocchi_core::{Backend, BocchiError, DType, Result};
 
 use crate::clip::model::{ClipConfig, ClipTextModel};
 use crate::clip::sdxl::SdxlClipConfig;
@@ -174,22 +174,37 @@ impl<B: Backend> DiffusionModel<B> {
     /// let model = DiffusionModel::from_pretrained("runwayml/stable-diffusion-v1-5", &backend)?;
     /// ```
     pub fn from_pretrained(repo_id: &str, backend: &B) -> Result<Self> {
+        Self::from_pretrained_with_dtype(repo_id, backend, None)
+    }
+
+    /// Load from a pretrained model, casting all weights to the given dtype.
+    pub fn from_pretrained_with_dtype(
+        repo_id: &str,
+        backend: &B,
+        target_dtype: Option<DType>,
+    ) -> Result<Self> {
         let repo = HfModelRepo::new(repo_id)?;
         let pipeline_type = repo.pipeline_type()?;
 
-        info!(repo = repo_id, pipeline = ?pipeline_type, "Loading diffusion model");
+        info!(repo = repo_id, pipeline = ?pipeline_type, dtype = ?target_dtype, "Loading diffusion model");
 
         match pipeline_type {
-            PipelineType::StableDiffusion => load_sd15(&repo, backend),
-            PipelineType::StableDiffusionXL => load_sdxl(&repo, backend),
+            PipelineType::StableDiffusion => load_sd15(&repo, backend, target_dtype),
+            PipelineType::StableDiffusionXL => load_sdxl(&repo, backend, target_dtype),
         }
     }
 
     /// Load from a local directory that has the same layout as a HuggingFace repo.
-    ///
-    /// The directory should contain `model_index.json` and subdirectories for
-    /// each component (`text_encoder/`, `unet/`, `vae/`, `tokenizer/`).
     pub fn from_local(dir: &Path, backend: &B) -> Result<Self> {
+        Self::from_local_with_dtype(dir, backend, None)
+    }
+
+    /// Load from a local directory, casting all weights to the given dtype.
+    pub fn from_local_with_dtype(
+        dir: &Path,
+        backend: &B,
+        target_dtype: Option<DType>,
+    ) -> Result<Self> {
         let index_path = dir.join("model_index.json");
         let data = std::fs::read_to_string(&index_path).map_err(|e| {
             BocchiError::WeightError(format!(
@@ -207,11 +222,11 @@ impl<B: Backend> DiffusionModel<B> {
             ))
         })?;
 
-        info!(dir = %dir.display(), pipeline = ?pipeline_type, "Loading diffusion model from local directory");
+        info!(dir = %dir.display(), pipeline = ?pipeline_type, dtype = ?target_dtype, "Loading diffusion model from local directory");
 
         match pipeline_type {
-            PipelineType::StableDiffusion => load_sd15_local(dir, backend),
-            PipelineType::StableDiffusionXL => load_sdxl_local(dir, backend),
+            PipelineType::StableDiffusion => load_sd15_local(dir, backend, target_dtype),
+            PipelineType::StableDiffusionXL => load_sdxl_local(dir, backend, target_dtype),
         }
     }
 }
@@ -220,26 +235,32 @@ impl<B: Backend> DiffusionModel<B> {
 // SD1.5 loading
 // ---------------------------------------------------------------------------
 
-fn load_sd15<B: Backend>(repo: &HfModelRepo, backend: &B) -> Result<DiffusionModel<B>> {
+fn load_sd15<B: Backend>(
+    repo: &HfModelRepo,
+    backend: &B,
+    target_dtype: Option<DType>,
+) -> Result<DiffusionModel<B>> {
     // Text encoder
     info!("Loading CLIP text encoder...");
     let clip_path = repo.get_component_safetensors("text_encoder")?;
     let clip_loader = SafeTensorsLoader::open(&clip_path)?;
     let clip_config = ClipConfig::sd15();
-    let clip_model = ClipTextModel::from_safetensors(&clip_loader, clip_config, backend)?;
+    let clip_model =
+        ClipTextModel::from_safetensors(&clip_loader, clip_config, backend, target_dtype)?;
 
     // UNet
     info!("Loading UNet...");
     let unet_path = repo.get_component_safetensors("unet")?;
     let unet_loader = SafeTensorsLoader::open(&unet_path)?;
     let unet_config = UNetConfig::sd15();
-    let unet_model = UNet2DConditionModel::from_safetensors(&unet_loader, unet_config, backend)?;
+    let unet_model =
+        UNet2DConditionModel::from_safetensors(&unet_loader, unet_config, backend, target_dtype)?;
 
     // VAE
     info!("Loading VAE decoder...");
     let vae_path = repo.get_component_safetensors("vae")?;
     let vae_config = VaeConfig::sd15();
-    let vae_decoder = VaeDecoder::from_safetensors(&vae_path, backend, vae_config)?;
+    let vae_decoder = VaeDecoder::from_safetensors(&vae_path, backend, vae_config, target_dtype)?;
 
     // Tokenizer
     info!("Loading CLIP tokenizer...");
@@ -255,26 +276,32 @@ fn load_sd15<B: Backend>(repo: &HfModelRepo, backend: &B) -> Result<DiffusionMod
     })
 }
 
-fn load_sd15_local<B: Backend>(dir: &Path, backend: &B) -> Result<DiffusionModel<B>> {
+fn load_sd15_local<B: Backend>(
+    dir: &Path,
+    backend: &B,
+    target_dtype: Option<DType>,
+) -> Result<DiffusionModel<B>> {
     // Text encoder
     info!("Loading CLIP text encoder...");
     let clip_path = find_safetensors(&dir.join("text_encoder"))?;
     let clip_loader = SafeTensorsLoader::open(&clip_path)?;
     let clip_config = ClipConfig::sd15();
-    let clip_model = ClipTextModel::from_safetensors(&clip_loader, clip_config, backend)?;
+    let clip_model =
+        ClipTextModel::from_safetensors(&clip_loader, clip_config, backend, target_dtype)?;
 
     // UNet
     info!("Loading UNet...");
     let unet_path = find_safetensors(&dir.join("unet"))?;
     let unet_loader = SafeTensorsLoader::open(&unet_path)?;
     let unet_config = UNetConfig::sd15();
-    let unet_model = UNet2DConditionModel::from_safetensors(&unet_loader, unet_config, backend)?;
+    let unet_model =
+        UNet2DConditionModel::from_safetensors(&unet_loader, unet_config, backend, target_dtype)?;
 
     // VAE
     info!("Loading VAE decoder...");
     let vae_path = find_safetensors(&dir.join("vae"))?;
     let vae_config = VaeConfig::sd15();
-    let vae_decoder = VaeDecoder::from_safetensors(&vae_path, backend, vae_config)?;
+    let vae_decoder = VaeDecoder::from_safetensors(&vae_path, backend, vae_config, target_dtype)?;
 
     // Tokenizer
     info!("Loading CLIP tokenizer...");
@@ -293,7 +320,11 @@ fn load_sd15_local<B: Backend>(dir: &Path, backend: &B) -> Result<DiffusionModel
 // SDXL loading
 // ---------------------------------------------------------------------------
 
-fn load_sdxl<B: Backend>(repo: &HfModelRepo, backend: &B) -> Result<DiffusionModel<B>> {
+fn load_sdxl<B: Backend>(
+    repo: &HfModelRepo,
+    backend: &B,
+    target_dtype: Option<DType>,
+) -> Result<DiffusionModel<B>> {
     // Dual CLIP text encoders
     info!("Loading SDXL dual CLIP text encoders...");
     let clip_l_path = repo.get_component_safetensors("text_encoder")?;
@@ -306,8 +337,10 @@ fn load_sdxl<B: Backend>(repo: &HfModelRepo, backend: &B) -> Result<DiffusionMod
     let clip_l_config = sdxl_clip_config.clip_l.clone();
     let clip_g_config = sdxl_clip_config.clip_g.clone();
 
-    let clip_l = ClipTextModel::from_safetensors(&clip_l_loader, clip_l_config, backend)?;
-    let clip_g = ClipTextModel::from_safetensors(&clip_g_loader, clip_g_config, backend)?;
+    let clip_l =
+        ClipTextModel::from_safetensors(&clip_l_loader, clip_l_config, backend, target_dtype)?;
+    let clip_g =
+        ClipTextModel::from_safetensors(&clip_g_loader, clip_g_config, backend, target_dtype)?;
 
     let dual_clip = crate::clip::sdxl::SdxlDualClip::new(clip_l, clip_g);
 
@@ -326,13 +359,15 @@ fn load_sdxl<B: Backend>(repo: &HfModelRepo, backend: &B) -> Result<DiffusionMod
         norm_num_groups: 32,
         norm_eps: 1e-6,
     };
-    let unet_model = UNet2DConditionModel::from_safetensors(&unet_loader, unet_config, backend)?;
+    let unet_model =
+        UNet2DConditionModel::from_safetensors(&unet_loader, unet_config, backend, target_dtype)?;
 
     // VAE
     info!("Loading SDXL VAE decoder...");
     let vae_path = repo.get_component_safetensors("vae")?;
     let vae_config = VaeConfig::sd15(); // SDXL uses same VAE architecture
-    let vae_decoder = VaeDecoder::from_safetensors(&vae_path, backend, vae_config)?;
+    let vae_decoder =
+        VaeDecoder::from_safetensors(&vae_path, backend, vae_config, target_dtype)?;
 
     // Tokenizer (shared between CLIP-L and CLIP-G — same BPE vocabulary)
     info!("Loading CLIP tokenizer...");
@@ -348,7 +383,11 @@ fn load_sdxl<B: Backend>(repo: &HfModelRepo, backend: &B) -> Result<DiffusionMod
     })
 }
 
-fn load_sdxl_local<B: Backend>(dir: &Path, backend: &B) -> Result<DiffusionModel<B>> {
+fn load_sdxl_local<B: Backend>(
+    dir: &Path,
+    backend: &B,
+    target_dtype: Option<DType>,
+) -> Result<DiffusionModel<B>> {
     // Dual CLIP text encoders
     info!("Loading SDXL dual CLIP text encoders...");
     let clip_l_path = find_safetensors(&dir.join("text_encoder"))?;
@@ -361,8 +400,10 @@ fn load_sdxl_local<B: Backend>(dir: &Path, backend: &B) -> Result<DiffusionModel
     let clip_l_config = sdxl_clip_config.clip_l.clone();
     let clip_g_config = sdxl_clip_config.clip_g.clone();
 
-    let clip_l = ClipTextModel::from_safetensors(&clip_l_loader, clip_l_config, backend)?;
-    let clip_g = ClipTextModel::from_safetensors(&clip_g_loader, clip_g_config, backend)?;
+    let clip_l =
+        ClipTextModel::from_safetensors(&clip_l_loader, clip_l_config, backend, target_dtype)?;
+    let clip_g =
+        ClipTextModel::from_safetensors(&clip_g_loader, clip_g_config, backend, target_dtype)?;
 
     let dual_clip = crate::clip::sdxl::SdxlDualClip::new(clip_l, clip_g);
 
@@ -381,13 +422,15 @@ fn load_sdxl_local<B: Backend>(dir: &Path, backend: &B) -> Result<DiffusionModel
         norm_num_groups: 32,
         norm_eps: 1e-6,
     };
-    let unet_model = UNet2DConditionModel::from_safetensors(&unet_loader, unet_config, backend)?;
+    let unet_model =
+        UNet2DConditionModel::from_safetensors(&unet_loader, unet_config, backend, target_dtype)?;
 
     // VAE
     info!("Loading SDXL VAE decoder...");
     let vae_path = find_safetensors(&dir.join("vae"))?;
     let vae_config = VaeConfig::sd15();
-    let vae_decoder = VaeDecoder::from_safetensors(&vae_path, backend, vae_config)?;
+    let vae_decoder =
+        VaeDecoder::from_safetensors(&vae_path, backend, vae_config, target_dtype)?;
 
     // Tokenizer
     info!("Loading CLIP tokenizer...");

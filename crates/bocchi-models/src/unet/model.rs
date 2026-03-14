@@ -6,7 +6,7 @@ use bocchi_core::nn::linear::Linear;
 use bocchi_core::nn::norm::{GroupNorm, LayerNorm};
 use bocchi_core::nn::Module;
 use bocchi_core::weights::SafeTensorsLoader;
-use bocchi_core::{Conv2dConfig, Result, Shape, Tensor};
+use bocchi_core::{Conv2dConfig, DType, Result, Shape, Tensor};
 
 use super::blocks::{
     sinusoidal_embedding, BasicTransformerBlock, CrossAttnDownBlock, CrossAttnUpBlock,
@@ -196,9 +196,10 @@ impl<B: Backend> UNet2DConditionModel<B> {
         loader: &SafeTensorsLoader,
         config: UNetConfig,
         backend: &B,
+        target_dtype: Option<DType>,
     ) -> Result<Self> {
         let load = |name: &str| -> Result<Tensor<B>> {
-            let (storage, shape, dtype) = loader.load_tensor(name, backend)?;
+            let (storage, shape, dtype) = loader.load_tensor_as(name, backend, target_dtype)?;
             Ok(Tensor::from_storage(storage, shape, dtype, backend))
         };
 
@@ -229,26 +230,26 @@ impl<B: Backend> UNet2DConditionModel<B> {
 
         // Block 0: CrossAttnDownBlock(320 -> 320)
         down_blocks.push(DownBlockType::CrossAttn(load_cross_attn_down_block(
-            loader, backend, &config, "down_blocks.0", 320, 320, true,
+            loader, backend, &config, "down_blocks.0", 320, 320, true, target_dtype,
         )?));
 
         // Block 1: CrossAttnDownBlock(320 -> 640)
         down_blocks.push(DownBlockType::CrossAttn(load_cross_attn_down_block(
-            loader, backend, &config, "down_blocks.1", 320, 640, true,
+            loader, backend, &config, "down_blocks.1", 320, 640, true, target_dtype,
         )?));
 
         // Block 2: CrossAttnDownBlock(640 -> 1280)
         down_blocks.push(DownBlockType::CrossAttn(load_cross_attn_down_block(
-            loader, backend, &config, "down_blocks.2", 640, 1280, true,
+            loader, backend, &config, "down_blocks.2", 640, 1280, true, target_dtype,
         )?));
 
         // Block 3: DownBlock(1280 -> 1280, no attention, no downsampler)
         down_blocks.push(DownBlockType::Plain(load_down_block(
-            loader, backend, &config, "down_blocks.3", 1280, 1280, false,
+            loader, backend, &config, "down_blocks.3", 1280, 1280, false, target_dtype,
         )?));
 
         // --- mid block ---
-        let mid_block = load_mid_block(loader, backend, &config, "mid_block")?;
+        let mid_block = load_mid_block(loader, backend, &config, "mid_block", target_dtype)?;
 
         // --- up blocks ---
         let mut up_blocks: Vec<UpBlockType<B>> = Vec::new();
@@ -262,6 +263,7 @@ impl<B: Backend> UNet2DConditionModel<B> {
             &[2560, 2560, 2560],
             1280,
             true,
+            target_dtype,
         )?));
 
         // Block 1: CrossAttnUpBlock(2560 -> 1280)
@@ -273,6 +275,7 @@ impl<B: Backend> UNet2DConditionModel<B> {
             &[2560, 2560, 1920],
             1280,
             true,
+            target_dtype,
         )?));
 
         // Block 2: CrossAttnUpBlock(1920 -> 640)
@@ -284,6 +287,7 @@ impl<B: Backend> UNet2DConditionModel<B> {
             &[1920, 1280, 960],
             640,
             true,
+            target_dtype,
         )?));
 
         // Block 3: CrossAttnUpBlock(960 -> 320, no upsampler)
@@ -295,6 +299,7 @@ impl<B: Backend> UNet2DConditionModel<B> {
             &[960, 640, 640],
             320,
             false,
+            target_dtype,
         )?));
 
         // --- conv_norm_out ---
@@ -338,9 +343,10 @@ fn load_linear<B: Backend>(
     loader: &SafeTensorsLoader,
     backend: &B,
     prefix: &str,
+    target_dtype: Option<DType>,
 ) -> Result<Linear<B>> {
     let load = |name: &str| -> Result<Tensor<B>> {
-        let (storage, shape, dtype) = loader.load_tensor(name, backend)?;
+        let (storage, shape, dtype) = loader.load_tensor_as(name, backend, target_dtype)?;
         Ok(Tensor::from_storage(storage, shape, dtype, backend))
     };
 
@@ -358,9 +364,10 @@ fn load_linear_squeeze<B: Backend>(
     loader: &SafeTensorsLoader,
     backend: &B,
     prefix: &str,
+    target_dtype: Option<DType>,
 ) -> Result<Linear<B>> {
     let load = |name: &str| -> Result<Tensor<B>> {
-        let (storage, shape, dtype) = loader.load_tensor(name, backend)?;
+        let (storage, shape, dtype) = loader.load_tensor_as(name, backend, target_dtype)?;
         Ok(Tensor::from_storage(storage, shape, dtype, backend))
     };
 
@@ -381,9 +388,10 @@ fn load_conv2d<B: Backend>(
     backend: &B,
     prefix: &str,
     config: Conv2dConfig,
+    target_dtype: Option<DType>,
 ) -> Result<Conv2d<B>> {
     let load = |name: &str| -> Result<Tensor<B>> {
-        let (storage, shape, dtype) = loader.load_tensor(name, backend)?;
+        let (storage, shape, dtype) = loader.load_tensor_as(name, backend, target_dtype)?;
         Ok(Tensor::from_storage(storage, shape, dtype, backend))
     };
 
@@ -399,9 +407,10 @@ fn load_group_norm<B: Backend>(
     prefix: &str,
     num_groups: usize,
     eps: f64,
+    target_dtype: Option<DType>,
 ) -> Result<GroupNorm<B>> {
     let load = |name: &str| -> Result<Tensor<B>> {
-        let (storage, shape, dtype) = loader.load_tensor(name, backend)?;
+        let (storage, shape, dtype) = loader.load_tensor_as(name, backend, target_dtype)?;
         Ok(Tensor::from_storage(storage, shape, dtype, backend))
     };
 
@@ -419,9 +428,10 @@ fn load_layer_norm<B: Backend>(
     backend: &B,
     prefix: &str,
     eps: f64,
+    target_dtype: Option<DType>,
 ) -> Result<LayerNorm<B>> {
     let load = |name: &str| -> Result<Tensor<B>> {
-        let (storage, shape, dtype) = loader.load_tensor(name, backend)?;
+        let (storage, shape, dtype) = loader.load_tensor_as(name, backend, target_dtype)?;
         Ok(Tensor::from_storage(storage, shape, dtype, backend))
     };
 
@@ -439,12 +449,13 @@ fn load_cross_attention<B: Backend>(
     prefix: &str,
     num_heads: usize,
     head_dim: usize,
+    target_dtype: Option<DType>,
 ) -> Result<CrossAttention<B>> {
     Ok(CrossAttention::new(
-        load_linear(loader, backend, &format!("{prefix}.to_q"))?,
-        load_linear(loader, backend, &format!("{prefix}.to_k"))?,
-        load_linear(loader, backend, &format!("{prefix}.to_v"))?,
-        load_linear(loader, backend, &format!("{prefix}.to_out.0"))?,
+        load_linear(loader, backend, &format!("{prefix}.to_q"), target_dtype)?,
+        load_linear(loader, backend, &format!("{prefix}.to_k"), target_dtype)?,
+        load_linear(loader, backend, &format!("{prefix}.to_v"), target_dtype)?,
+        load_linear(loader, backend, &format!("{prefix}.to_out.0"), target_dtype)?,
         num_heads,
         head_dim,
     ))
@@ -455,10 +466,11 @@ fn load_feed_forward<B: Backend>(
     loader: &SafeTensorsLoader,
     backend: &B,
     prefix: &str,
+    target_dtype: Option<DType>,
 ) -> Result<FeedForward<B>> {
     Ok(FeedForward::new(
-        load_linear(loader, backend, &format!("{prefix}.net.0.proj"))?,
-        load_linear(loader, backend, &format!("{prefix}.net.2"))?,
+        load_linear(loader, backend, &format!("{prefix}.net.0.proj"), target_dtype)?,
+        load_linear(loader, backend, &format!("{prefix}.net.2"), target_dtype)?,
     ))
 }
 
@@ -469,6 +481,7 @@ fn load_basic_transformer_block<B: Backend>(
     config: &UNetConfig,
     prefix: &str,
     channels: usize,
+    target_dtype: Option<DType>,
 ) -> Result<BasicTransformerBlock<B>> {
     // In SD1.5, attention_head_dim is the number of attention heads (not the dim per head).
     // Example: channels=320, attention_head_dim=8 → 8 heads, head_dim=40
@@ -476,24 +489,26 @@ fn load_basic_transformer_block<B: Backend>(
     let head_dim = channels / config.attention_head_dim;
 
     Ok(BasicTransformerBlock::new(
-        load_layer_norm(loader, backend, &format!("{prefix}.norm1"), config.norm_eps)?,
+        load_layer_norm(loader, backend, &format!("{prefix}.norm1"), config.norm_eps, target_dtype)?,
         load_cross_attention(
             loader,
             backend,
             &format!("{prefix}.attn1"),
             num_heads,
             head_dim,
+            target_dtype,
         )?,
-        load_layer_norm(loader, backend, &format!("{prefix}.norm2"), config.norm_eps)?,
+        load_layer_norm(loader, backend, &format!("{prefix}.norm2"), config.norm_eps, target_dtype)?,
         load_cross_attention(
             loader,
             backend,
             &format!("{prefix}.attn2"),
             num_heads,
             head_dim,
+            target_dtype,
         )?,
-        load_layer_norm(loader, backend, &format!("{prefix}.norm3"), config.norm_eps)?,
-        load_feed_forward(loader, backend, &format!("{prefix}.ff"))?,
+        load_layer_norm(loader, backend, &format!("{prefix}.norm3"), config.norm_eps, target_dtype)?,
+        load_feed_forward(loader, backend, &format!("{prefix}.ff"), target_dtype)?,
     ))
 }
 
@@ -504,6 +519,7 @@ fn load_transformer_2d<B: Backend>(
     config: &UNetConfig,
     prefix: &str,
     channels: usize,
+    target_dtype: Option<DType>,
 ) -> Result<Transformer2DModel<B>> {
     Ok(Transformer2DModel::new(
         load_group_norm(
@@ -512,16 +528,18 @@ fn load_transformer_2d<B: Backend>(
             &format!("{prefix}.norm"),
             config.norm_num_groups,
             config.norm_eps,
+            target_dtype,
         )?,
-        load_linear_squeeze(loader, backend, &format!("{prefix}.proj_in"))?,
+        load_linear_squeeze(loader, backend, &format!("{prefix}.proj_in"), target_dtype)?,
         load_basic_transformer_block(
             loader,
             backend,
             config,
             &format!("{prefix}.transformer_blocks.0"),
             channels,
+            target_dtype,
         )?,
-        load_linear_squeeze(loader, backend, &format!("{prefix}.proj_out"))?,
+        load_linear_squeeze(loader, backend, &format!("{prefix}.proj_out"), target_dtype)?,
     ))
 }
 
@@ -533,6 +551,7 @@ fn load_resnet_block<B: Backend>(
     prefix: &str,
     in_channels: usize,
     out_channels: usize,
+    target_dtype: Option<DType>,
 ) -> Result<ResnetBlock2D<B>> {
     let norm1 = load_group_norm(
         loader,
@@ -540,6 +559,7 @@ fn load_resnet_block<B: Backend>(
         &format!("{prefix}.norm1"),
         config.norm_num_groups,
         config.norm_eps,
+        target_dtype,
     )?;
     let conv1 = load_conv2d(
         loader,
@@ -549,14 +569,16 @@ fn load_resnet_block<B: Backend>(
             padding: [1, 1],
             ..Default::default()
         },
+        target_dtype,
     )?;
-    let time_emb_proj = load_linear(loader, backend, &format!("{prefix}.time_emb_proj"))?;
+    let time_emb_proj = load_linear(loader, backend, &format!("{prefix}.time_emb_proj"), target_dtype)?;
     let norm2 = load_group_norm(
         loader,
         backend,
         &format!("{prefix}.norm2"),
         config.norm_num_groups,
         config.norm_eps,
+        target_dtype,
     )?;
     let conv2 = load_conv2d(
         loader,
@@ -566,6 +588,7 @@ fn load_resnet_block<B: Backend>(
             padding: [1, 1],
             ..Default::default()
         },
+        target_dtype,
     )?;
 
     let skip_conv = if in_channels != out_channels {
@@ -574,6 +597,7 @@ fn load_resnet_block<B: Backend>(
             backend,
             &format!("{prefix}.conv_shortcut"),
             Conv2dConfig::default(), // 1x1 conv, no padding
+            target_dtype,
         )?)
     } else {
         None
@@ -593,6 +617,7 @@ fn load_cross_attn_down_block<B: Backend>(
     in_channels: usize,
     out_channels: usize,
     has_downsampler: bool,
+    target_dtype: Option<DType>,
 ) -> Result<CrossAttnDownBlock<B>> {
     let mut resnets = Vec::new();
     let mut attentions = Vec::new();
@@ -606,6 +631,7 @@ fn load_cross_attn_down_block<B: Backend>(
             &format!("{prefix}.resnets.{i}"),
             resnet_in,
             out_channels,
+            target_dtype,
         )?);
         attentions.push(load_transformer_2d(
             loader,
@@ -613,6 +639,7 @@ fn load_cross_attn_down_block<B: Backend>(
             config,
             &format!("{prefix}.attentions.{i}"),
             out_channels,
+            target_dtype,
         )?);
     }
 
@@ -626,6 +653,7 @@ fn load_cross_attn_down_block<B: Backend>(
                 padding: [1, 1],
                 ..Default::default()
             },
+            target_dtype,
         )?))
     } else {
         None
@@ -643,6 +671,7 @@ fn load_down_block<B: Backend>(
     in_channels: usize,
     out_channels: usize,
     has_downsampler: bool,
+    target_dtype: Option<DType>,
 ) -> Result<DownBlock<B>> {
     let mut resnets = Vec::new();
 
@@ -655,6 +684,7 @@ fn load_down_block<B: Backend>(
             &format!("{prefix}.resnets.{i}"),
             resnet_in,
             out_channels,
+            target_dtype,
         )?);
     }
 
@@ -668,6 +698,7 @@ fn load_down_block<B: Backend>(
                 padding: [1, 1],
                 ..Default::default()
             },
+            target_dtype,
         )?))
     } else {
         None
@@ -682,6 +713,7 @@ fn load_mid_block<B: Backend>(
     backend: &B,
     config: &UNetConfig,
     prefix: &str,
+    target_dtype: Option<DType>,
 ) -> Result<UNetMidBlock<B>> {
     let mid_channels = *config.block_out_channels.last().unwrap();
 
@@ -692,6 +724,7 @@ fn load_mid_block<B: Backend>(
         &format!("{prefix}.resnets.0"),
         mid_channels,
         mid_channels,
+        target_dtype,
     )?;
     let attention = load_transformer_2d(
         loader,
@@ -699,6 +732,7 @@ fn load_mid_block<B: Backend>(
         config,
         &format!("{prefix}.attentions.0"),
         mid_channels,
+        target_dtype,
     )?;
     let resnet2 = load_resnet_block(
         loader,
@@ -707,6 +741,7 @@ fn load_mid_block<B: Backend>(
         &format!("{prefix}.resnets.1"),
         mid_channels,
         mid_channels,
+        target_dtype,
     )?;
 
     Ok(UNetMidBlock::new(resnet1, attention, resnet2))
@@ -725,6 +760,7 @@ fn load_cross_attn_up_block<B: Backend>(
     resnet_in_channels: &[usize],
     out_channels: usize,
     has_upsampler: bool,
+    target_dtype: Option<DType>,
 ) -> Result<CrossAttnUpBlock<B>> {
     let n = resnet_in_channels.len();
     let mut resnets = Vec::new();
@@ -738,6 +774,7 @@ fn load_cross_attn_up_block<B: Backend>(
             &format!("{prefix}.resnets.{i}"),
             resnet_in_channels[i],
             out_channels,
+            target_dtype,
         )?);
         attentions.push(load_transformer_2d(
             loader,
@@ -745,6 +782,7 @@ fn load_cross_attn_up_block<B: Backend>(
             config,
             &format!("{prefix}.attentions.{i}"),
             out_channels,
+            target_dtype,
         )?);
     }
 
@@ -757,6 +795,7 @@ fn load_cross_attn_up_block<B: Backend>(
                 padding: [1, 1],
                 ..Default::default()
             },
+            target_dtype,
         )?))
     } else {
         None
@@ -774,6 +813,7 @@ fn load_up_block<B: Backend>(
     resnet_in_channels: &[usize],
     out_channels: usize,
     has_upsampler: bool,
+    target_dtype: Option<DType>,
 ) -> Result<UpBlock<B>> {
     let n = resnet_in_channels.len();
     let mut resnets = Vec::new();
@@ -786,6 +826,7 @@ fn load_up_block<B: Backend>(
             &format!("{prefix}.resnets.{i}"),
             resnet_in_channels[i],
             out_channels,
+            target_dtype,
         )?);
     }
 
@@ -798,6 +839,7 @@ fn load_up_block<B: Backend>(
                 padding: [1, 1],
                 ..Default::default()
             },
+            target_dtype,
         )?))
     } else {
         None
