@@ -1,31 +1,37 @@
-//! Scaled dot-product attention with two backend paths:
+//! Scaled dot-product attention with three backend paths (tried in order):
 //!
-//! 1. **cuDNN Multi-Head Attention** (preferred) — uses `cudnnMultiHeadAttnForward`
+//! 1. **cuDNN Frontend SDPA / Flash Attention** (fastest, `cfg(has_cudnn_frontend)`)
+//!    — uses the cudnn_frontend C++ library's Graph API to build a fused
+//!    BMM1+Scale+Softmax+BMM2 operation graph that maps to flash attention
+//!    kernels on SM80+. This is accessed via a C++ FFI wrapper in `csrc/`.
+//!    Requires cudnn_frontend headers at build time.
+//!
+//! 2. **cuDNN Legacy Multi-Head Attention** — uses `cudnnMultiHeadAttnForward`
 //!    with projection sizes = 0 for pre-projected Q/K/V. This path is fused and
-//!    optimized by NVIDIA.
+//!    optimized by NVIDIA but does not use flash attention kernels.
 //!
-//! 2. **cuBLAS gemm + cuDNN softmax** (fallback) — manually composes the attention
-//!    formula using batched gemm and softmax primitives.
+//! 3. **cuBLAS gemm + cuDNN softmax** (fallback) — manually composes the attention
+//!    formula using batched gemm and softmax primitives. Uses
+//!    `cublasGemmStridedBatchedEx` for mixed-precision matmul: bf16/f16 inputs
+//!    with f32 compute and f32 output, avoiding explicit dtype casts.
 //!
-//! The cuDNN MHA path is attempted first; if it fails (e.g. unsupported config or
-//! older cuDNN version), the fallback is used automatically.
+//! The paths are attempted in order; if one fails, the next is tried automatically.
 //!
 //! Input layout (already reshaped by caller):
 //!   Q, K, V: [batch, num_heads, seq_len, head_dim] or [batch*num_heads, seq_len, head_dim]
 //!
-//! bf16/f16 support: inputs are cast to f32 via host round-trip, attention is
-//! computed in f32 (scores and softmax are always f32), and the output is cast
-//! back to the original dtype. This avoids needing mixed-precision cuBLAS raw
-//! API or dtype-templated reshape kernels. The cast overhead is negligible for
-//! typical SD1.5 attention sizes (seq <= 4096, hidden <= 1280).
+//! bf16/f16 support: the cuBLAS fallback uses mixed-precision GemmEx to compute
+//! scores and attn*V in f32 directly from bf16/f16 inputs (no cast needed for
+//! matmul). Softmax is always f32. The final output is cast back to the input
+//! dtype via a device-side kernel.
 
 use std::os::raw::{c_int, c_uint, c_void};
 use std::ptr;
 use std::sync::Arc;
 
 use bocchi_core::{AttnConfig, BocchiError, DType, Result, Shape};
-use cudarc::cublas::sys::cublasOperation_t;
-use cudarc::cublas::{CudaBlas, Gemm, GemmConfig, StridedBatchedConfig};
+use cudarc::cublas::sys::{self as cublas_sys, cublasOperation_t};
+use cudarc::cublas::CudaBlas;
 use cudarc::cudnn::sys::{self as cudnn_sys, cudnnStatus_t};
 use cudarc::driver::{CudaModule, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, LaunchConfig, PushKernelArg};
 
@@ -112,6 +118,31 @@ pub fn attention(
             v_shape_ref = v_shape;
         }
 
+        // --- Try cuDNN frontend SDPA (flash attention) first ---
+        #[cfg(has_cudnn_frontend)]
+        {
+            let fa_scale = cfg.scale.unwrap_or(1.0 / (cfg.head_dim as f32).sqrt());
+            match crate::sdpa::flash_attention(
+                cudnn_handle, stream,
+                q_ref, q_shape_ref, k_ref, k_shape_ref, v_ref, v_shape_ref,
+                fa_scale, cfg.causal, dtype,
+            ) {
+                Ok(out) => {
+                    if is_3d {
+                        let batch = q_dims[0];
+                        let seq_q = q_dims[1];
+                        let final_out = reshape_bhsd_to_bshd(stream, module, &out, batch, seq_q, cfg.num_heads, cfg.head_dim, dtype)?;
+                        return Ok(final_out);
+                    }
+                    return Ok(out);
+                }
+                Err(e) => {
+                    tracing::debug!("cuDNN frontend SDPA failed ({e}), trying legacy MHA");
+                }
+            }
+        }
+
+        // --- Fallback: cuDNN legacy MHA ---
         match attention_cudnn_mha(cudnn_handle, stream, q_ref, q_shape_ref, k_ref, k_shape_ref, v_ref, v_shape_ref, cfg, dtype) {
             Ok(out) => {
                 // If we reshaped to 4D, reshape output back to 3D [B, S, H*D]
@@ -448,43 +479,16 @@ fn attention_cublas_softmax(
     cfg: &AttnConfig,
     dtype: DType,
 ) -> Result<CudaStorage> {
-    // For bf16/f16 inputs, cast to f32 using device-side kernel (no host round-trip).
-    let (q_f32, k_f32, v_f32);
-    let (q_work, k_work, v_work): (&CudaStorage, &CudaStorage, &CudaStorage);
-    if dtype != DType::F32 {
-        q_f32 = crate::elementwise::cast_device(module, stream, q, dtype, DType::F32)?;
-        k_f32 = crate::elementwise::cast_device(module, stream, k, dtype, DType::F32)?;
-        v_f32 = crate::elementwise::cast_device(module, stream, v, dtype, DType::F32)?;
-        q_work = &q_f32;
-        k_work = &k_f32;
-        v_work = &v_f32;
-    } else {
-        q_work = q;
-        k_work = k;
-        v_work = v;
-    }
-
     let q_dims = q_shape.dims();
     let k_dims = k_shape.dims();
 
     // Determine batch*heads, seq lengths, and head_dim.
-    //
-    // For 3-D inputs [B, S, num_heads * head_dim]:
-    //   - Use cfg.num_heads and cfg.head_dim to split the last dimension
-    //   - Reshape to [B * num_heads, S, head_dim] for batched gemm
-    //
-    // For 4-D inputs [B, H, S, D]:
-    //   - Already multi-head, flatten batch*heads for gemm
     let (bh, seq_q, head_dim, need_reshape) = if q_dims.len() == 4 {
         (q_dims[0] * q_dims[1], q_dims[2], q_dims[3], false)
     } else if q_dims.len() == 3 {
         if cfg.num_heads > 1 {
-            // Multi-head: [B, S, H*D] -> [B*H, S, D]
-            let batch = q_dims[0];
-            let hd = cfg.head_dim;
-            (batch * cfg.num_heads, q_dims[1], hd, true)
+            (q_dims[0] * cfg.num_heads, q_dims[1], cfg.head_dim, true)
         } else {
-            // Single-head: use as-is
             (q_dims[0], q_dims[1], q_dims[2], false)
         }
     } else {
@@ -505,42 +509,33 @@ fn attention_cublas_softmax(
 
     let scale = cfg.scale.unwrap_or(1.0 / (head_dim as f32).sqrt());
 
-    // For multi-head 3-D inputs, we need to transpose from
-    // [B, S, H*D] to [B, H, S, D] then flatten to [B*H, S, D].
-    //
-    // Memory layout of [B, S, H*D] is: for each batch, for each seq pos,
-    // all heads' dims are interleaved as [h0_d0, h0_d1, ..., h1_d0, h1_d1, ...].
-    //
-    // We need [B*H, S, D] layout: for each batch*head combo, for each seq pos,
-    // just that head's D dims.
-    //
-    // This requires a physical transpose kernel.
-    // All work tensors are f32 at this point (cast above if needed).
-    let q_ptr: &CudaSlice<f32>;
-    let k_ptr: &CudaSlice<f32>;
-    let v_ptr: &CudaSlice<f32>;
+    // For multi-head 3-D inputs, reshape [B, S, H*D] -> [B*H, S, D].
+    // For bf16/f16 4-D inputs, we use cublasGemmStridedBatchedEx to compute
+    // scores directly from bf16/f16 data (no cast to f32 needed).
+    // For 3-D inputs, we still need to reshape first, which requires the
+    // native dtype, then use GemmEx on the reshaped data.
 
-    let (q_reshaped_storage, k_reshaped_storage, v_reshaped_storage);
+    // Reshape if needed (operates in original dtype to avoid cast)
+    let (q_reshaped, k_reshaped, v_reshaped);
+    let (q_work, k_work, v_work): (&CudaStorage, &CudaStorage, &CudaStorage);
     if need_reshape {
-        // Reshape [B, S, H*D] -> [B*H, S, D] via a custom transpose (always f32 in this path)
-        q_reshaped_storage = reshape_bshd_to_bhsd(stream, module, q_work, q_dims[0], seq_q, cfg.num_heads, head_dim, DType::F32)?;
-        k_reshaped_storage = reshape_bshd_to_bhsd(stream, module, k_work, k_dims[0], seq_k, cfg.num_heads, head_dim, DType::F32)?;
-        v_reshaped_storage = reshape_bshd_to_bhsd(stream, module, v_work, k_dims[0], seq_k, cfg.num_heads, head_dim, DType::F32)?;
-        q_ptr = q_reshaped_storage.as_f32();
-        k_ptr = k_reshaped_storage.as_f32();
-        v_ptr = v_reshaped_storage.as_f32();
+        q_reshaped = reshape_bshd_to_bhsd(stream, module, q, q_dims[0], seq_q, cfg.num_heads, head_dim, dtype)?;
+        k_reshaped = reshape_bshd_to_bhsd(stream, module, k, k_dims[0], seq_k, cfg.num_heads, head_dim, dtype)?;
+        v_reshaped = reshape_bshd_to_bhsd(stream, module, v, k_dims[0], seq_k, cfg.num_heads, head_dim, dtype)?;
+        q_work = &q_reshaped;
+        k_work = &k_reshaped;
+        v_work = &v_reshaped;
     } else {
-        // Borrow the f32 data directly — no dummy allocations needed
-        q_ptr = q_work.as_f32();
-        k_ptr = k_work.as_f32();
-        v_ptr = v_work.as_f32();
-    };
+        q_work = q;
+        k_work = k;
+        v_work = v;
+    }
 
     // -----------------------------------------------------------------------
     // Step 1: scores = Q * K^T / sqrt(d_k)  -->  [bh, seq_q, seq_k]
     // -----------------------------------------------------------------------
-    // Row-major C = Q * K^T is computed via cuBLAS col-major as:
-    //   gemm(T, N, seq_k, seq_q, head_dim, scale, K, head_dim, Q, head_dim, 0, C, seq_k)
+    // Uses cublasGemmStridedBatchedEx for mixed-precision: bf16/f16 inputs,
+    // f32 compute and output. This avoids casting Q and K to f32.
     let m_ci = seq_k as c_int;
     let n_ci = seq_q as c_int;
     let k_ci = head_dim as c_int;
@@ -555,28 +550,48 @@ fn attention_cublas_softmax(
         .map_err(driver_err)?;
 
     {
-        let scores_cfg = StridedBatchedConfig {
-            gemm: GemmConfig {
-                transa: cublasOperation_t::CUBLAS_OP_T,
-                transb: cublasOperation_t::CUBLAS_OP_N,
-                m: m_ci,
-                n: n_ci,
-                k: k_ci,
-                alpha: scale,
-                lda: k_ci,
-                ldb: k_ci,
-                beta: 0.0f32,
-                ldc: m_ci,
-            },
-            batch_size: bh as c_int,
-            stride_a: stride_k,
-            stride_b: stride_q,
-            stride_c: stride_scores,
+        let alpha: f32 = scale;
+        let beta: f32 = 0.0;
+
+        // Get raw pointers for Q and K in their native dtype
+        let (q_raw, k_raw, ab_type) = match dtype {
+            DType::BF16 => (
+                q_work.as_bf16().device_ptr(stream).0 as *const c_void,
+                k_work.as_bf16().device_ptr(stream).0 as *const c_void,
+                cublas_sys::cudaDataType::CUDA_R_16BF,
+            ),
+            DType::F16 => (
+                q_work.as_f16().device_ptr(stream).0 as *const c_void,
+                k_work.as_f16().device_ptr(stream).0 as *const c_void,
+                cublas_sys::cudaDataType::CUDA_R_16F,
+            ),
+            _ => (
+                q_work.as_f32().device_ptr(stream).0 as *const c_void,
+                k_work.as_f32().device_ptr(stream).0 as *const c_void,
+                cublas_sys::cudaDataType::CUDA_R_32F,
+            ),
         };
 
         unsafe {
-            blas.gemm_strided_batched(scores_cfg, k_ptr, q_ptr, &mut scores)
-                .map_err(cublas_err)?;
+            cudarc::cublas::result::gemm_strided_batched_ex(
+                *blas.handle(),
+                cublasOperation_t::CUBLAS_OP_T,   // transa: K^T
+                cublasOperation_t::CUBLAS_OP_N,   // transb: Q
+                m_ci, n_ci, k_ci,
+                &alpha as *const f32 as *const c_void,
+                k_raw, ab_type, k_ci,             // A = K
+                stride_k as i64,
+                q_raw, ab_type, k_ci,             // B = Q
+                stride_q as i64,
+                &beta as *const f32 as *const c_void,
+                scores.device_ptr_mut(stream).0 as *mut c_void,
+                cublas_sys::cudaDataType::CUDA_R_32F, // C = f32
+                m_ci,
+                stride_scores as i64,
+                bh as c_int,
+                cublas_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                cublas_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+            ).map_err(cublas_err)?;
         }
     }
 
@@ -695,34 +710,52 @@ fn attention_cublas_softmax(
     // -----------------------------------------------------------------------
     // Step 5: output = attn_weights * V  -->  [bh, seq_q, head_dim]
     // -----------------------------------------------------------------------
+    // attn_weights is f32 (from softmax). cuBLAS doesn't support mixed A/B
+    // types (bf16 * f32), so we use all-f32 gemm here. For bf16/f16, V is
+    // cast to f32 once (cheaper than casting Q+K+V as the old code did).
     let out_elems = bh * seq_q * head_dim;
     let mut output = stream.alloc_zeros::<f32>(out_elems).map_err(driver_err)?;
 
     let stride_v = (seq_k * head_dim) as i64;
     let stride_out = (seq_q * head_dim) as i64;
 
-    let out_cfg = StridedBatchedConfig {
-        gemm: GemmConfig {
-            transa: cublasOperation_t::CUBLAS_OP_N,
-            transb: cublasOperation_t::CUBLAS_OP_N,
-            m: head_dim as c_int,
-            n: seq_q as c_int,
-            k: seq_k as c_int,
-            alpha: 1.0f32,
-            lda: head_dim as c_int,
-            ldb: seq_k as c_int,
-            beta: 0.0f32,
-            ldc: head_dim as c_int,
-        },
-        batch_size: bh as c_int,
-        stride_a: stride_v,
-        stride_b: stride_scores,
-        stride_c: stride_out,
-    };
+    {
+        let alpha: f32 = 1.0;
+        let beta: f32 = 0.0;
 
-    unsafe {
-        blas.gemm_strided_batched(out_cfg, v_ptr, &attn_weights, &mut output)
-            .map_err(cublas_err)?;
+        // Cast V to f32 if needed (single cast vs old code's 3 casts)
+        let v_f32_cast;
+        let v_f32_ptr: *const c_void = if dtype != DType::F32 {
+            v_f32_cast = crate::elementwise::cast_device(module, stream, v_work, dtype, DType::F32)?;
+            v_f32_cast.as_f32().device_ptr(stream).0 as *const c_void
+        } else {
+            v_work.as_f32().device_ptr(stream).0 as *const c_void
+        };
+
+        unsafe {
+            cudarc::cublas::result::gemm_strided_batched_ex(
+                *blas.handle(),
+                cublasOperation_t::CUBLAS_OP_N,   // transa: V
+                cublasOperation_t::CUBLAS_OP_N,   // transb: attn_weights
+                head_dim as c_int, seq_q as c_int, seq_k as c_int,
+                &alpha as *const f32 as *const c_void,
+                v_f32_ptr,
+                cublas_sys::cudaDataType::CUDA_R_32F, head_dim as c_int,
+                stride_v as i64,
+                attn_weights.device_ptr(stream).0 as *const c_void,
+                cublas_sys::cudaDataType::CUDA_R_32F,
+                seq_k as c_int,
+                stride_scores as i64,
+                &beta as *const f32 as *const c_void,
+                output.device_ptr_mut(stream).0 as *mut c_void,
+                cublas_sys::cudaDataType::CUDA_R_32F,
+                head_dim as c_int,
+                stride_out as i64,
+                bh as c_int,
+                cublas_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                cublas_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+            ).map_err(cublas_err)?;
+        }
     }
 
     // If we reshaped to multi-head, reshape output back:

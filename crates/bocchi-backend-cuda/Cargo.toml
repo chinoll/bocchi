@@ -9,3 +9,7 @@ cudarc = { version = "0.16", features = ["cublas", "cudnn", "f16", "cuda-version
 half.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+lazy_static = "1"
+
+[build-dependencies]
+cc = "1"

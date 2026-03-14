@@ -262,8 +262,10 @@ name = "bocchi-backend-cuda"
 version = "0.1.0"
 dependencies = [
  "bocchi-core",
+ "cc",
  "cudarc",
  "half",
+ "lazy_static",
  "thiserror",
  "tracing",
 ]

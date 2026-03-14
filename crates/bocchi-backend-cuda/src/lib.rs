@@ -28,6 +28,8 @@ pub mod elementwise;
 pub mod kernels;
 pub mod memory;
 pub mod norm;
+#[cfg(has_cudnn_frontend)]
+pub mod sdpa;
 pub mod storage;
 
 pub use storage::CudaStorage;
