@@ -493,6 +493,10 @@ impl Backend for CudaBackend {
         elementwise::chunk(&self.stream, storage, shape, chunks, dim, dtype)
     }
 
+    fn upsample_nearest2x(&self, input: &Self::Storage, shape: &Shape, dtype: DType) -> Result<Self::Storage> {
+        elementwise::upsample_nearest2x(&self.module, &self.stream, input, shape, dtype)
+    }
+
     fn broadcast_add(
         &self,
         x: &Self::Storage,

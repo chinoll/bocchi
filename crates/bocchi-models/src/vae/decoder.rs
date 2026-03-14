@@ -294,30 +294,13 @@ fn nearest_upsample_2x<B: Backend>(input: &Tensor<B>) -> Result<Tensor<B>> {
         ));
     }
     let (n, c, h, w) = (dims[0], dims[1], dims[2], dims[3]);
-    let new_h = h * 2;
-    let new_w = w * 2;
-
-    let data = input.to_vec_f32()?;
-    let mut out = vec![0.0f32; n * c * new_h * new_w];
-
-    for batch in 0..n {
-        for ch in 0..c {
-            for y in 0..h {
-                for x in 0..w {
-                    let val = data[batch * c * h * w + ch * h * w + y * w + x];
-                    // Write to 2x2 block
-                    let base = batch * c * new_h * new_w + ch * new_h * new_w;
-                    out[base + (2 * y) * new_w + (2 * x)] = val;
-                    out[base + (2 * y) * new_w + (2 * x + 1)] = val;
-                    out[base + (2 * y + 1) * new_w + (2 * x)] = val;
-                    out[base + (2 * y + 1) * new_w + (2 * x + 1)] = val;
-                }
-            }
-        }
-    }
-
-    let result = Tensor::from_vec(out, Shape::new(vec![n, c, new_h, new_w]), input.backend())?;
-    result.to_dtype(input.dtype())
+    let up_storage = input.backend().upsample_nearest2x(input.storage(), input.shape(), input.dtype())?;
+    Ok(Tensor::from_storage(
+        up_storage,
+        Shape::new(vec![n, c, h * 2, w * 2]),
+        input.dtype(),
+        input.backend(),
+    ))
 }
 
 // ---------------------------------------------------------------------------

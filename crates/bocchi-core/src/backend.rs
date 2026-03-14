@@ -209,6 +209,14 @@ pub trait Backend: Clone + Send + Sync + 'static {
         dtype: DType,
     ) -> Result<Vec<Self::Storage>>;
 
+    /// Nearest-neighbor 2x upsample: [N, C, H, W] -> [N, C, 2H, 2W]
+    fn upsample_nearest2x(
+        &self,
+        input: &Self::Storage,
+        shape: &Shape, // [N, C, H, W]
+        dtype: DType,
+    ) -> Result<Self::Storage>;
+
     /// Broadcast add: adds `bias` to `x` with broadcasting.
     /// Supports: [N,C,H,W] + [1,C,1,1] and [M,N] + [1,N] patterns.
     fn broadcast_add(

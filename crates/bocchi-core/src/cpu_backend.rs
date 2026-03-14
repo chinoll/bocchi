@@ -435,6 +435,10 @@ impl Backend for CpuBackend {
         todo!("CpuBackend::chunk not yet implemented")
     }
 
+    fn upsample_nearest2x(&self, _input: &Self::Storage, _shape: &Shape, _dtype: DType) -> Result<Self::Storage> {
+        todo!("CpuBackend::upsample_nearest2x")
+    }
+
     fn broadcast_add(
         &self,
         _x: &Self::Storage,

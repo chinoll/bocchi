@@ -831,6 +831,91 @@ pub fn chunk(
 }
 
 // ---------------------------------------------------------------------------
+// Upsample nearest 2x
+// ---------------------------------------------------------------------------
+
+/// Nearest-neighbor 2x upsample: [N, C, H, W] -> [N, C, 2H, 2W]
+pub fn upsample_nearest2x(
+    module: &Arc<CudaModule>,
+    stream: &Arc<CudaStream>,
+    input: &CudaStorage,
+    shape: &Shape,
+    dtype: DType,
+) -> Result<CudaStorage> {
+    let dims = shape.dims();
+    let (n, c, h, w) = (dims[0] as u32, dims[1] as u32, dims[2] as u32, dims[3] as u32);
+    let total = n * c * h * 2 * w * 2;
+
+    let kernel_name = format!("upsample_nearest2x_{}", dtype_suffix(dtype));
+    let func = module.load_function(&kernel_name).map_err(driver_err)?;
+    let cfg = launch_cfg(total);
+
+    match dtype {
+        DType::F32 => {
+            let in_data = input.as_f32();
+            let mut output = stream.alloc_zeros::<f32>(total as usize).map_err(driver_err)?;
+            unsafe {
+                stream
+                    .launch_builder(&func)
+                    .arg(in_data)
+                    .arg(&mut output)
+                    .arg(&n)
+                    .arg(&c)
+                    .arg(&h)
+                    .arg(&w)
+                    .arg(&total)
+                    .launch(cfg)
+                    .map_err(driver_err)?;
+            }
+            Ok(CudaStorage::F32(output))
+        }
+        DType::F16 => {
+            let in_data = input.as_f16();
+            let mut output = stream
+                .alloc_zeros::<half::f16>(total as usize)
+                .map_err(driver_err)?;
+            unsafe {
+                stream
+                    .launch_builder(&func)
+                    .arg(in_data)
+                    .arg(&mut output)
+                    .arg(&n)
+                    .arg(&c)
+                    .arg(&h)
+                    .arg(&w)
+                    .arg(&total)
+                    .launch(cfg)
+                    .map_err(driver_err)?;
+            }
+            Ok(CudaStorage::F16(output))
+        }
+        DType::BF16 => {
+            let in_data = input.as_bf16();
+            let mut output = stream
+                .alloc_zeros::<half::bf16>(total as usize)
+                .map_err(driver_err)?;
+            unsafe {
+                stream
+                    .launch_builder(&func)
+                    .arg(in_data)
+                    .arg(&mut output)
+                    .arg(&n)
+                    .arg(&c)
+                    .arg(&h)
+                    .arg(&w)
+                    .arg(&total)
+                    .launch(cfg)
+                    .map_err(driver_err)?;
+            }
+            Ok(CudaStorage::BF16(output))
+        }
+        other => Err(BocchiError::BackendError(format!(
+            "unsupported dtype for upsample_nearest2x: {other}"
+        ))),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Public helper for loading the module (used by other submodules)
 // ---------------------------------------------------------------------------
 

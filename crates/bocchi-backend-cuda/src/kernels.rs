@@ -774,4 +774,69 @@ extern "C" __global__ void cast_bf16_to_f16(const __nv_bfloat16* input, __half* 
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) output[i] = __float2half(__bfloat162float(input[i]));
 }
+
+// ============================================================
+//  UPSAMPLE NEAREST 2x KERNELS
+//  Input: [N, C, H, W], Output: [N, C, 2H, 2W]
+//  One thread per output element.
+// ============================================================
+
+extern "C" __global__ void upsample_nearest2x_f32(
+    const float* input, float* output,
+    unsigned int n, unsigned int c, unsigned int h, unsigned int w,
+    unsigned int total)
+{
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    unsigned int ow = w * 2;
+    unsigned int oh = h * 2;
+    // Decompose output index
+    unsigned int ox = i % ow;
+    unsigned int oy = (i / ow) % oh;
+    unsigned int ch = (i / (ow * oh)) % c;
+    unsigned int batch = i / (ow * oh * c);
+    // Source coordinates
+    unsigned int sx = ox / 2;
+    unsigned int sy = oy / 2;
+    unsigned int src_idx = batch * (c * h * w) + ch * (h * w) + sy * w + sx;
+    output[i] = input[src_idx];
+}
+
+extern "C" __global__ void upsample_nearest2x_f16(
+    const __half* input, __half* output,
+    unsigned int n, unsigned int c, unsigned int h, unsigned int w,
+    unsigned int total)
+{
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    unsigned int ow = w * 2;
+    unsigned int oh = h * 2;
+    unsigned int ox = i % ow;
+    unsigned int oy = (i / ow) % oh;
+    unsigned int ch = (i / (ow * oh)) % c;
+    unsigned int batch = i / (ow * oh * c);
+    unsigned int sx = ox / 2;
+    unsigned int sy = oy / 2;
+    unsigned int src_idx = batch * (c * h * w) + ch * (h * w) + sy * w + sx;
+    output[i] = input[src_idx];
+}
+
+extern "C" __global__ void upsample_nearest2x_bf16(
+    const __nv_bfloat16* input, __nv_bfloat16* output,
+    unsigned int n, unsigned int c, unsigned int h, unsigned int w,
+    unsigned int total)
+{
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    unsigned int ow = w * 2;
+    unsigned int oh = h * 2;
+    unsigned int ox = i % ow;
+    unsigned int oy = (i / ow) % oh;
+    unsigned int ch = (i / (ow * oh)) % c;
+    unsigned int batch = i / (ow * oh * c);
+    unsigned int sx = ox / 2;
+    unsigned int sy = oy / 2;
+    unsigned int src_idx = batch * (c * h * w) + ch * (h * w) + sy * w + sx;
+    output[i] = input[src_idx];
+}
 "#;

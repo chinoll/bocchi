@@ -474,56 +474,19 @@ impl<B: Backend> Upsample2D<B> {
     ///
     /// * `x` — shape `[B, C, H, W]`
     /// * returns — shape `[B, C, 2*H, 2*W]`
-    ///
-    /// Note: nearest-neighbor interpolation is done via manual repeat; a proper
-    /// backend `interpolate` op would be more efficient.
     pub fn forward(&self, x: &Tensor<B>) -> Result<Tensor<B>> {
-        // Nearest-neighbor 2x upsample: repeat each spatial element.
-        // This is a placeholder approach using backend ops.
-        // A dedicated `interpolate_nearest` backend op would be preferred.
         let dims = x.shape().dims().to_vec();
         let (batch, channels, h, w) = (dims[0], dims[1], dims[2], dims[3]);
-
-        // We approximate nearest-neighbor 2x by:
-        // 1. Reshape [B, C, H, W] -> [B, C, H, 1, W, 1]
-        // 2. Expand/repeat to [B, C, H, 2, W, 2]
-        // 3. Reshape to [B, C, 2H, 2W]
-        //
-        // Since we don't have expand/repeat, we use the data directly.
-        // For now, we do it via to_vec_f32 / from_vec as a fallback.
-        let data = x.to_vec_f32()?;
         let new_h = h * 2;
         let new_w = w * 2;
-        let mut upsampled = vec![0.0f32; batch * channels * new_h * new_w];
 
-        for b in 0..batch {
-            for c in 0..channels {
-                for ih in 0..h {
-                    for iw in 0..w {
-                        let val = data[b * channels * h * w + c * h * w + ih * w + iw];
-                        // Place into 2x2 block
-                        for dh in 0..2 {
-                            for dw in 0..2 {
-                                let oh = ih * 2 + dh;
-                                let ow = iw * 2 + dw;
-                                upsampled[b * channels * new_h * new_w
-                                    + c * new_h * new_w
-                                    + oh * new_w
-                                    + ow] = val;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let up_tensor = Tensor::from_vec(
-            upsampled,
+        let up_storage = x.backend().upsample_nearest2x(x.storage(), x.shape(), x.dtype())?;
+        let up_tensor = Tensor::from_storage(
+            up_storage,
             Shape::new(vec![batch, channels, new_h, new_w]),
+            x.dtype(),
             x.backend(),
-        )?;
-        // Preserve input dtype (from_vec always creates f32)
-        let up_tensor = up_tensor.to_dtype(x.dtype())?;
+        );
         self.conv.forward_input(&up_tensor)
     }
 }
