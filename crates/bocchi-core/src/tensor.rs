@@ -554,7 +554,9 @@ impl<B: Backend> Tensor<B> {
             for i in 0..total {
                 out[i] = a_data[i] + b_data[i % n];
             }
-            Tensor::from_vec(out, self.shape.clone(), &self.backend)
+            let result = Tensor::from_vec(out, self.shape.clone(), &self.backend)?;
+            // Preserve input dtype (from_vec always creates f32)
+            result.to_dtype(self.dtype)
         } else {
             Err(BocchiError::InvalidShape(format!(
                 "broadcast_add: unsupported shape combination {} and {}",

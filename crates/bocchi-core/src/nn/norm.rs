@@ -44,6 +44,12 @@ impl<B: Backend> GroupNorm<B> {
 
 impl<B: Backend> Module<B> for GroupNorm<B> {
     fn forward(&self, input: &Tensor<B>) -> Result<Tensor<B>> {
+        // Ensure input matches weight dtype (handles mixed-precision from embeddings)
+        let input = if input.dtype() != self.weight.dtype() {
+            input.to_dtype(self.weight.dtype())?
+        } else {
+            input.clone()
+        };
         let out_storage = input.backend().group_norm(
             input.storage(),
             input.shape(),
@@ -94,6 +100,12 @@ impl<B: Backend> LayerNorm<B> {
 
 impl<B: Backend> Module<B> for LayerNorm<B> {
     fn forward(&self, input: &Tensor<B>) -> Result<Tensor<B>> {
+        // Ensure input matches weight dtype (handles mixed-precision from embeddings)
+        let input = if input.dtype() != self.weight.dtype() {
+            input.to_dtype(self.weight.dtype())?
+        } else {
+            input.clone()
+        };
         let out_storage = input.backend().layer_norm(
             input.storage(),
             input.shape(),

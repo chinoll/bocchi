@@ -39,6 +39,12 @@ impl<B: Backend> Module<B> for Linear<B> {
     /// * `input` — shape `[batch, in_features]`
     /// * returns — shape `[batch, out_features]`
     fn forward(&self, input: &Tensor<B>) -> Result<Tensor<B>> {
+        // Ensure input matches weight dtype
+        let input = if input.dtype() != self.weight.dtype() {
+            input.to_dtype(self.weight.dtype())?
+        } else {
+            input.clone()
+        };
         // weight: [out, in] -> weight^T: [in, out]
         let weight_t = self.weight.transpose(0, 1)?;
         // input: [batch, in] @ weight_t: [in, out] -> [batch, out]

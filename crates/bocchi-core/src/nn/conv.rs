@@ -47,6 +47,12 @@ impl<B: Backend> Conv2d<B> {
     /// on the convolution configuration and cannot be determined from the
     /// `Module` trait alone.
     pub fn forward_input(&self, input: &Tensor<B>) -> Result<Tensor<B>> {
+        // Ensure input matches weight dtype
+        let input = if input.dtype() != self.weight.dtype() {
+            input.to_dtype(self.weight.dtype())?
+        } else {
+            input.clone()
+        };
         let bias_storage = self.bias.as_ref().map(|b| b.storage());
         let out_storage = input.backend().conv2d(
             input.storage(),

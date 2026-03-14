@@ -522,6 +522,8 @@ impl<B: Backend> Upsample2D<B> {
             Shape::new(vec![batch, channels, new_h, new_w]),
             x.backend(),
         )?;
+        // Preserve input dtype (from_vec always creates f32)
+        let up_tensor = up_tensor.to_dtype(x.dtype())?;
         self.conv.forward_input(&up_tensor)
     }
 }
@@ -925,7 +927,9 @@ fn broadcast_add_4d<B: Backend>(x: &Tensor<B>, bias: &Tensor<B>) -> Result<Tenso
         }
     }
 
-    Tensor::from_vec(out, x.shape().clone(), x.backend())
+    let result = Tensor::from_vec(out, x.shape().clone(), x.backend())?;
+    // Preserve input dtype (from_vec always creates f32)
+    result.to_dtype(x.dtype())
 }
 
 /// Compute sinusoidal timestep embedding.

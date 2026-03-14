@@ -316,7 +316,8 @@ fn nearest_upsample_2x<B: Backend>(input: &Tensor<B>) -> Result<Tensor<B>> {
         }
     }
 
-    Tensor::from_vec(out, Shape::new(vec![n, c, new_h, new_w]), input.backend())
+    let result = Tensor::from_vec(out, Shape::new(vec![n, c, new_h, new_w]), input.backend())?;
+    result.to_dtype(input.dtype())
 }
 
 // ---------------------------------------------------------------------------

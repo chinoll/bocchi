@@ -97,7 +97,9 @@ impl<B: Backend> ClipTextEmbeddings<B> {
         }
 
         // Shape: [1, seq_len, hidden_size]
-        Tensor::from_vec(out, Shape::new(vec![1, seq_len, h]), backend)
+        let result = Tensor::from_vec(out, Shape::new(vec![1, seq_len, h]), backend)?;
+        // Cast to weight dtype (e.g. bf16) so downstream layers don't mismatch
+        result.to_dtype(self.token_embedding_weight.dtype())
     }
 }
 
