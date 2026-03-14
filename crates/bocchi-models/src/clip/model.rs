@@ -4,7 +4,7 @@
 //! to convert text prompts into conditioning embeddings.
 
 use bocchi_core::nn::{LayerNorm, Linear, Module};
-use bocchi_core::{Backend, Result, Shape, Tensor};
+use bocchi_core::{AttnConfig, Backend, Result, Shape, Tensor};
 use bocchi_core::weights::SafeTensorsLoader;
 
 // ---------------------------------------------------------------------------
@@ -147,87 +147,47 @@ impl<B: Backend> ClipAttention<B> {
         let dims = input.shape().dims();
         let seq_len = dims[1];
         let hidden = dims[2];
-        let backend = input.backend().clone();
 
-        // Project Q, K, V -- each [1, seq_len, hidden_size]
-        // Linear expects [batch, in_features] or [batch, seq, in_features].
-        // Our Linear.forward reshapes to 2D internally via broadcast_add, so
-        // we reshape input to [seq_len, hidden] for the projection, then back.
+        // Project Q, K, V -- each [seq_len, hidden_size]
         let input_2d = input.reshape(Shape::new(vec![seq_len, hidden]))?;
-        let q = self.q_proj.forward(&input_2d)?; // [seq_len, hidden]
+        let q = self.q_proj.forward(&input_2d)?;
         let k = self.k_proj.forward(&input_2d)?;
         let v = self.v_proj.forward(&input_2d)?;
 
-        // Manual multi-head attention via matmul.
-        // We operate on the flat f32 data for the head splitting / causal mask
-        // because the backend may not support reshape to 4D + batched matmul.
-        let q_data = q.to_vec_f32()?;
-        let k_data = k.to_vec_f32()?;
-        let v_data = v.to_vec_f32()?;
+        // Reshape to [1, seq_len, hidden] for backend attention
+        let q = q.reshape(Shape::new(vec![1, seq_len, hidden]))?;
+        let k = k.reshape(Shape::new(vec![1, seq_len, hidden]))?;
+        let v = v.reshape(Shape::new(vec![1, seq_len, hidden]))?;
 
-        let nh = self.num_heads;
-        let hd = self.head_dim;
-        let scale = 1.0 / (hd as f32).sqrt();
+        // Use backend attention op (cuBLAS + cuDNN on CUDA) with causal mask
+        let cfg = AttnConfig {
+            num_heads: self.num_heads,
+            head_dim: self.head_dim,
+            causal: true,
+            scale: None,
+        };
+        let mask_storage: Option<&B::Storage> = None;
+        let attn_storage = q.backend().attention(
+            q.storage(),
+            q.shape(),
+            k.storage(),
+            k.shape(),
+            v.storage(),
+            v.shape(),
+            mask_storage,
+            &cfg,
+            q.dtype(),
+        )?;
+        let attn_out = Tensor::from_storage(
+            attn_storage,
+            q.shape().clone(),
+            q.dtype(),
+            q.backend(),
+        );
 
-        // Output buffer: [seq_len, hidden]
-        let mut out_data = vec![0.0f32; seq_len * hidden];
-
-        // For each head, compute scaled dot-product attention with causal mask.
-        for h in 0..nh {
-            let h_off = h * hd;
-
-            // Compute attention scores: Q * K^T  ->  [seq_len, seq_len]
-            let mut scores = vec![0.0f32; seq_len * seq_len];
-            for i in 0..seq_len {
-                for j in 0..seq_len {
-                    if j > i {
-                        // Causal mask: future positions get -inf
-                        scores[i * seq_len + j] = f32::NEG_INFINITY;
-                    } else {
-                        let mut dot = 0.0f32;
-                        for d in 0..hd {
-                            dot += q_data[i * hidden + h_off + d]
-                                * k_data[j * hidden + h_off + d];
-                        }
-                        scores[i * seq_len + j] = dot * scale;
-                    }
-                }
-            }
-
-            // Softmax over last dim (seq_len) for each query position.
-            for i in 0..seq_len {
-                let row = &mut scores[i * seq_len..(i + 1) * seq_len];
-                let max_val = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                let mut sum = 0.0f32;
-                for v in row.iter_mut() {
-                    *v = (*v - max_val).exp();
-                    sum += *v;
-                }
-                if sum > 0.0 {
-                    for v in row.iter_mut() {
-                        *v /= sum;
-                    }
-                }
-            }
-
-            // Weighted sum of values: attn_weights * V  ->  [seq_len, hd]
-            for i in 0..seq_len {
-                for d in 0..hd {
-                    let mut acc = 0.0f32;
-                    for j in 0..seq_len {
-                        acc += scores[i * seq_len + j]
-                            * v_data[j * hidden + h_off + d];
-                    }
-                    out_data[i * hidden + h_off + d] = acc;
-                }
-            }
-        }
-
-        // Apply output projection.
-        let attn_out = Tensor::from_vec(out_data, Shape::new(vec![seq_len, hidden]), &backend)?;
-        let projected = self.out_proj.forward(&attn_out)?;
-
-        // Reshape back to [1, seq_len, hidden].
+        // Output projection: [1, seq_len, hidden] -> [seq_len, hidden] -> project -> [1, seq_len, hidden]
+        let attn_2d = attn_out.reshape(Shape::new(vec![seq_len, hidden]))?;
+        let projected = self.out_proj.forward(&attn_2d)?;
         projected.reshape(Shape::new(vec![1, seq_len, hidden]))
     }
 }

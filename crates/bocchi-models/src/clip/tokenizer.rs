@@ -141,7 +141,8 @@ impl ClipTokenizer {
         // Load merges
         let merges_data = std::fs::read_to_string(merges_path)?;
         let mut bpe_ranks = HashMap::new();
-        for (rank, line) in merges_data.lines().enumerate() {
+        let mut rank = 0usize;
+        for line in merges_data.lines() {
             // Skip the header line (starts with "#version")
             if line.starts_with('#') {
                 continue;
@@ -152,6 +153,7 @@ impl ClipTokenizer {
                     (parts[0].to_string(), parts[1].to_string()),
                     rank,
                 );
+                rank += 1;
             }
         }
 
@@ -212,7 +214,8 @@ impl ClipTokenizer {
     /// The word should already have `</w>` appended to the last character.
     fn bpe(&self, token: &str) -> Vec<String> {
         if token.len() <= 1 {
-            return vec![token.to_string()];
+            // Single-character tokens still need the </w> suffix
+            return vec![format!("{token}</w>")];
         }
 
         // Split into individual characters, appending </w> to the last one
@@ -357,8 +360,8 @@ impl ClipTokenizer {
             tokens.push(EOT_TOKEN);
         }
 
-        // Pad or truncate to max_length
-        tokens.resize(self.max_length, 0);
+        // Pad or truncate to max_length (CLIP uses EOT as pad token)
+        tokens.resize(self.max_length, EOT_TOKEN);
         tokens
     }
 
@@ -439,7 +442,7 @@ mod tests {
         assert_eq!(tokens.len(), 77);
         assert_eq!(tokens[0], SOT_TOKEN);
         assert_eq!(tokens[1], EOT_TOKEN);
-        assert!(tokens[2..].iter().all(|&t| t == 0));
+        assert!(tokens[2..].iter().all(|&t| t == EOT_TOKEN));
     }
 
     #[test]

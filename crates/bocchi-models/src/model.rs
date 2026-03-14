@@ -4,6 +4,8 @@
 //! (SD1.5, SDXL, future Flux/DiT variants) so that pipeline code can work
 //! with any supported model through a single interface.
 
+use std::time::Instant;
+
 use bocchi_core::tensor::Tensor;
 use bocchi_core::{Backend, DType, Result, Shape};
 
@@ -95,7 +97,10 @@ impl<B: Backend> DiffusionModel<B> {
     ///
     /// Returns a tensor of shape `[1, 3, H, W]` in pixel space.
     pub fn generate(&self, params: GenerateParams<'_, B>, backend: &B) -> Result<Tensor<B>> {
+        let t_total = Instant::now();
+
         // --- Step 1: Tokenise and encode text ---
+        let t_clip = Instant::now();
         let tokens = self.tokenizer.encode(params.prompt);
 
         let text_embeddings = match &self.text_encoder {
@@ -105,7 +110,6 @@ impl<B: Backend> DiffusionModel<B> {
                 emb_l
             }
         };
-        text_embeddings.debug_print("CLIP text_embeddings")?;
 
         let uncond_embeddings = if params.guidance.needs_uncond() {
             let neg = params.negative_prompt.unwrap_or("");
@@ -121,6 +125,7 @@ impl<B: Backend> DiffusionModel<B> {
         } else {
             None
         };
+        let clip_ms = t_clip.elapsed().as_millis();
 
         // --- Step 2: Initialise scheduler and latent noise ---
         params.scheduler.set_timesteps(params.num_inference_steps);
@@ -130,14 +135,11 @@ impl<B: Backend> DiffusionModel<B> {
         let latent_shape = Shape::new(vec![1, 4, latent_height, latent_width]);
 
         let latent = Tensor::randn(latent_shape, DType::F32, backend, params.seed)?;
-        latent.debug_print("initial_noise (before sigma scaling)")?;
-        // Scale initial noise by init_noise_sigma (required for correct denoising)
         let init_sigma = params.scheduler.init_noise_sigma();
-        info!("init_noise_sigma = {:.6}", init_sigma);
         let mut latent = latent.mul_scalar(init_sigma)?;
-        latent.debug_print("initial_latent (after sigma scaling)")?;
 
         // --- Step 3: Denoising loop ---
+        let t_denoise = Instant::now();
         let timesteps = params.scheduler.timesteps().to_vec();
         let unet = match &self.denoiser {
             Denoiser::UNet(u) => u,
@@ -145,37 +147,40 @@ impl<B: Backend> DiffusionModel<B> {
 
         let total_steps = timesteps.len();
         for (step_idx, &t) in timesteps.iter().enumerate() {
+            let t_step = Instant::now();
             let scale = params.scheduler.scale_model_input(t);
-            info!("Step {}/{} (t={:.1}, scale={:.6})", step_idx + 1, total_steps, t, scale);
 
             let latent_input = if (scale - 1.0).abs() > 1e-10 {
                 latent.mul_scalar(scale)?
             } else {
                 latent.clone()
             };
-            latent_input.debug_print(&format!("  step{}_unet_input", step_idx + 1))?;
 
             let noise_pred = unet.forward(&latent_input, t, &text_embeddings)?;
-            noise_pred.debug_print(&format!("  step{}_noise_pred_cond", step_idx + 1))?;
 
             let guided_noise = if let Some(ref uncond_emb) = uncond_embeddings {
                 let uncond_noise = unet.forward(&latent_input, t, uncond_emb)?;
-                uncond_noise.debug_print(&format!("  step{}_noise_pred_uncond", step_idx + 1))?;
                 params.guidance.apply(&noise_pred, Some(&uncond_noise), t)?
             } else {
                 params.guidance.apply(&noise_pred, None, t)?
             };
-            guided_noise.debug_print(&format!("  step{}_guided_noise", step_idx + 1))?;
 
             let output = params.scheduler.step(&guided_noise, t, &latent)?;
             latent = output.prev_sample;
-            latent.debug_print(&format!("  step{}_latent_out", step_idx + 1))?;
+
+            let step_ms = t_step.elapsed().as_millis();
+            info!("Step {}/{} (t={:.1}) {step_ms}ms", step_idx + 1, total_steps, t);
         }
+        let denoise_ms = t_denoise.elapsed().as_millis();
 
         // --- Step 4: VAE decode ---
-        latent.debug_print("vae_input (final latent)")?;
+        let t_vae = Instant::now();
         let image = self.vae_decoder.forward(&latent)?;
-        image.debug_print("vae_output (pixel space)")?;
+        let vae_ms = t_vae.elapsed().as_millis();
+
+        let total_ms = t_total.elapsed().as_millis();
+        eprintln!("[TIMING] clip={clip_ms}ms denoise={denoise_ms}ms ({total_steps} steps, {:.0}ms/step) vae={vae_ms}ms total={total_ms}ms",
+            denoise_ms as f64 / total_steps as f64);
 
         Ok(image)
     }
