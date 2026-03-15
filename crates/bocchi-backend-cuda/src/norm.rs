@@ -85,7 +85,7 @@ pub fn layer_norm(
             let in_data = input.as_f32();
             let w_data = weight.as_f32();
             let b_data = bias.as_f32();
-            let mut output = stream.alloc_zeros::<f32>(total).map_err(driver_err)?;
+            let mut output = unsafe { stream.alloc::<f32>(total).map_err(driver_err)? };
 
             unsafe {
                 stream
@@ -106,9 +106,8 @@ pub fn layer_norm(
             let in_data = input.as_f16();
             let w_data = weight.as_f16();
             let b_data = bias.as_f16();
-            let mut output = stream
-                .alloc_zeros::<half::f16>(total)
-                .map_err(driver_err)?;
+            let mut output =
+                unsafe { stream.alloc::<half::f16>(total).map_err(driver_err)? };
 
             unsafe {
                 stream
@@ -129,9 +128,8 @@ pub fn layer_norm(
             let in_data = input.as_bf16();
             let w_data = weight.as_bf16();
             let b_data = bias.as_bf16();
-            let mut output = stream
-                .alloc_zeros::<half::bf16>(total)
-                .map_err(driver_err)?;
+            let mut output =
+                unsafe { stream.alloc::<half::bf16>(total).map_err(driver_err)? };
 
             unsafe {
                 stream
@@ -209,7 +207,7 @@ pub fn group_norm(
             let in_data = input.as_f32();
             let w_data = weight.as_f32();
             let b_data = bias.as_f32();
-            let mut output = stream.alloc_zeros::<f32>(total).map_err(driver_err)?;
+            let mut output = unsafe { stream.alloc::<f32>(total).map_err(driver_err)? };
 
             unsafe {
                 stream
@@ -232,9 +230,8 @@ pub fn group_norm(
             let in_data = input.as_f16();
             let w_data = weight.as_f16();
             let b_data = bias.as_f16();
-            let mut output = stream
-                .alloc_zeros::<half::f16>(total)
-                .map_err(driver_err)?;
+            let mut output =
+                unsafe { stream.alloc::<half::f16>(total).map_err(driver_err)? };
 
             unsafe {
                 stream
@@ -257,9 +254,8 @@ pub fn group_norm(
             let in_data = input.as_bf16();
             let w_data = weight.as_bf16();
             let b_data = bias.as_bf16();
-            let mut output = stream
-                .alloc_zeros::<half::bf16>(total)
-                .map_err(driver_err)?;
+            let mut output =
+                unsafe { stream.alloc::<half::bf16>(total).map_err(driver_err)? };
 
             unsafe {
                 stream

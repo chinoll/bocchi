@@ -66,7 +66,7 @@ macro_rules! impl_unary {
             match dtype {
                 DType::F32 => {
                     let input = a.as_f32();
-                    let mut output = stream.alloc_zeros::<f32>(n as usize).map_err(driver_err)?;
+                    let mut output = unsafe { stream.alloc::<f32>(n as usize).map_err(driver_err)? };
                     unsafe {
                         stream
                             .launch_builder(&func)
@@ -80,9 +80,8 @@ macro_rules! impl_unary {
                 }
                 DType::F16 => {
                     let input = a.as_f16();
-                    let mut output = stream
-                        .alloc_zeros::<half::f16>(n as usize)
-                        .map_err(driver_err)?;
+                    let mut output =
+                        unsafe { stream.alloc::<half::f16>(n as usize).map_err(driver_err)? };
                     unsafe {
                         stream
                             .launch_builder(&func)
@@ -96,9 +95,8 @@ macro_rules! impl_unary {
                 }
                 DType::BF16 => {
                     let input = a.as_bf16();
-                    let mut output = stream
-                        .alloc_zeros::<half::bf16>(n as usize)
-                        .map_err(driver_err)?;
+                    let mut output =
+                        unsafe { stream.alloc::<half::bf16>(n as usize).map_err(driver_err)? };
                     unsafe {
                         stream
                             .launch_builder(&func)
@@ -149,9 +147,8 @@ macro_rules! impl_binary {
                 DType::F32 => {
                     let a_data = a.as_f32();
                     let b_data = b.as_f32();
-                    let mut output = stream
-                        .alloc_zeros::<f32>(n as usize)
-                        .map_err(driver_err)?;
+                    let mut output =
+                        unsafe { stream.alloc::<f32>(n as usize).map_err(driver_err)? };
                     unsafe {
                         stream
                             .launch_builder(&func)
@@ -167,9 +164,8 @@ macro_rules! impl_binary {
                 DType::F16 => {
                     let a_data = a.as_f16();
                     let b_data = b.as_f16();
-                    let mut output = stream
-                        .alloc_zeros::<half::f16>(n as usize)
-                        .map_err(driver_err)?;
+                    let mut output =
+                        unsafe { stream.alloc::<half::f16>(n as usize).map_err(driver_err)? };
                     unsafe {
                         stream
                             .launch_builder(&func)
@@ -185,9 +181,8 @@ macro_rules! impl_binary {
                 DType::BF16 => {
                     let a_data = a.as_bf16();
                     let b_data = b.as_bf16();
-                    let mut output = stream
-                        .alloc_zeros::<half::bf16>(n as usize)
-                        .map_err(driver_err)?;
+                    let mut output =
+                        unsafe { stream.alloc::<half::bf16>(n as usize).map_err(driver_err)? };
                     unsafe {
                         stream
                             .launch_builder(&func)
@@ -237,9 +232,8 @@ macro_rules! impl_scalar {
             match dtype {
                 DType::F32 => {
                     let input = a.as_f32();
-                    let mut output = stream
-                        .alloc_zeros::<f32>(n as usize)
-                        .map_err(driver_err)?;
+                    let mut output =
+                        unsafe { stream.alloc::<f32>(n as usize).map_err(driver_err)? };
                     unsafe {
                         stream
                             .launch_builder(&func)
@@ -254,9 +248,8 @@ macro_rules! impl_scalar {
                 }
                 DType::F16 => {
                     let input = a.as_f16();
-                    let mut output = stream
-                        .alloc_zeros::<half::f16>(n as usize)
-                        .map_err(driver_err)?;
+                    let mut output =
+                        unsafe { stream.alloc::<half::f16>(n as usize).map_err(driver_err)? };
                     unsafe {
                         stream
                             .launch_builder(&func)
@@ -271,9 +264,8 @@ macro_rules! impl_scalar {
                 }
                 DType::BF16 => {
                     let input = a.as_bf16();
-                    let mut output = stream
-                        .alloc_zeros::<half::bf16>(n as usize)
-                        .map_err(driver_err)?;
+                    let mut output =
+                        unsafe { stream.alloc::<half::bf16>(n as usize).map_err(driver_err)? };
                     unsafe {
                         stream
                             .launch_builder(&func)
@@ -322,7 +314,7 @@ pub fn cast_device(
     match (src_dtype, dst_dtype) {
         (DType::F32, DType::BF16) => {
             let input = storage.as_f32();
-            let mut output = stream.alloc_zeros::<half::bf16>(n as usize).map_err(driver_err)?;
+            let mut output = unsafe { stream.alloc::<half::bf16>(n as usize).map_err(driver_err)? };
             unsafe {
                 stream
                     .launch_builder(&func)
@@ -336,7 +328,7 @@ pub fn cast_device(
         }
         (DType::BF16, DType::F32) => {
             let input = storage.as_bf16();
-            let mut output = stream.alloc_zeros::<f32>(n as usize).map_err(driver_err)?;
+            let mut output = unsafe { stream.alloc::<f32>(n as usize).map_err(driver_err)? };
             unsafe {
                 stream
                     .launch_builder(&func)
@@ -350,7 +342,7 @@ pub fn cast_device(
         }
         (DType::F32, DType::F16) => {
             let input = storage.as_f32();
-            let mut output = stream.alloc_zeros::<half::f16>(n as usize).map_err(driver_err)?;
+            let mut output = unsafe { stream.alloc::<half::f16>(n as usize).map_err(driver_err)? };
             unsafe {
                 stream
                     .launch_builder(&func)
@@ -364,7 +356,7 @@ pub fn cast_device(
         }
         (DType::F16, DType::F32) => {
             let input = storage.as_f16();
-            let mut output = stream.alloc_zeros::<f32>(n as usize).map_err(driver_err)?;
+            let mut output = unsafe { stream.alloc::<f32>(n as usize).map_err(driver_err)? };
             unsafe {
                 stream
                     .launch_builder(&func)
@@ -378,7 +370,7 @@ pub fn cast_device(
         }
         (DType::F16, DType::BF16) => {
             let input = storage.as_f16();
-            let mut output = stream.alloc_zeros::<half::bf16>(n as usize).map_err(driver_err)?;
+            let mut output = unsafe { stream.alloc::<half::bf16>(n as usize).map_err(driver_err)? };
             unsafe {
                 stream
                     .launch_builder(&func)
@@ -392,7 +384,7 @@ pub fn cast_device(
         }
         (DType::BF16, DType::F16) => {
             let input = storage.as_bf16();
-            let mut output = stream.alloc_zeros::<half::f16>(n as usize).map_err(driver_err)?;
+            let mut output = unsafe { stream.alloc::<half::f16>(n as usize).map_err(driver_err)? };
             unsafe {
                 stream
                     .launch_builder(&func)
@@ -448,9 +440,8 @@ pub fn sum(
     match dtype {
         DType::F32 => {
             let input = a.as_f32();
-            let mut output = stream
-                .alloc_zeros::<f32>(outer_size)
-                .map_err(driver_err)?;
+            let mut output =
+                unsafe { stream.alloc::<f32>(outer_size).map_err(driver_err)? };
             unsafe {
                 stream
                     .launch_builder(&func)
@@ -465,9 +456,8 @@ pub fn sum(
         }
         DType::F16 => {
             let input = a.as_f16();
-            let mut output = stream
-                .alloc_zeros::<half::f16>(outer_size)
-                .map_err(driver_err)?;
+            let mut output =
+                unsafe { stream.alloc::<half::f16>(outer_size).map_err(driver_err)? };
             unsafe {
                 stream
                     .launch_builder(&func)
@@ -482,9 +472,8 @@ pub fn sum(
         }
         DType::BF16 => {
             let input = a.as_bf16();
-            let mut output = stream
-                .alloc_zeros::<half::bf16>(outer_size)
-                .map_err(driver_err)?;
+            let mut output =
+                unsafe { stream.alloc::<half::bf16>(outer_size).map_err(driver_err)? };
             unsafe {
                 stream
                     .launch_builder(&func)
@@ -650,7 +639,7 @@ pub fn transpose(
     match dtype {
         DType::F32 => {
             let input = storage.as_f32();
-            let mut output = stream.alloc_zeros::<f32>(total).map_err(driver_err)?;
+            let mut output = unsafe { stream.alloc::<f32>(total).map_err(driver_err)? };
             unsafe {
                 stream
                     .launch_builder(&func)
@@ -667,9 +656,8 @@ pub fn transpose(
         }
         DType::F16 => {
             let input = storage.as_f16();
-            let mut output = stream
-                .alloc_zeros::<half::f16>(total)
-                .map_err(driver_err)?;
+            let mut output =
+                unsafe { stream.alloc::<half::f16>(total).map_err(driver_err)? };
             unsafe {
                 stream
                     .launch_builder(&func)
@@ -686,9 +674,8 @@ pub fn transpose(
         }
         DType::BF16 => {
             let input = storage.as_bf16();
-            let mut output = stream
-                .alloc_zeros::<half::bf16>(total)
-                .map_err(driver_err)?;
+            let mut output =
+                unsafe { stream.alloc::<half::bf16>(total).map_err(driver_err)? };
             unsafe {
                 stream
                     .launch_builder(&func)
@@ -747,7 +734,7 @@ fn cat_two(
         DType::F32 => {
             let a_data = a.as_f32();
             let b_data = b.as_f32();
-            let mut output = stream.alloc_zeros::<f32>(total).map_err(driver_err)?;
+            let mut output = unsafe { stream.alloc::<f32>(total).map_err(driver_err)? };
             unsafe {
                 stream
                     .launch_builder(&func)
@@ -767,9 +754,8 @@ fn cat_two(
         DType::F16 => {
             let a_data = a.as_f16();
             let b_data = b.as_f16();
-            let mut output = stream
-                .alloc_zeros::<half::f16>(total)
-                .map_err(driver_err)?;
+            let mut output =
+                unsafe { stream.alloc::<half::f16>(total).map_err(driver_err)? };
             unsafe {
                 stream
                     .launch_builder(&func)
@@ -789,9 +775,8 @@ fn cat_two(
         DType::BF16 => {
             let a_data = a.as_bf16();
             let b_data = b.as_bf16();
-            let mut output = stream
-                .alloc_zeros::<half::bf16>(total)
-                .map_err(driver_err)?;
+            let mut output =
+                unsafe { stream.alloc::<half::bf16>(total).map_err(driver_err)? };
             unsafe {
                 stream
                     .launch_builder(&func)
@@ -919,7 +904,7 @@ pub fn chunk(
         let chunk_storage = match dtype {
             DType::F32 => {
                 let input = storage.as_f32();
-                let mut output = stream.alloc_zeros::<f32>(total).map_err(driver_err)?;
+                let mut output = unsafe { stream.alloc::<f32>(total).map_err(driver_err)? };
                 unsafe {
                     stream
                         .launch_builder(&func)
@@ -938,9 +923,8 @@ pub fn chunk(
             }
             DType::F16 => {
                 let input = storage.as_f16();
-                let mut output = stream
-                    .alloc_zeros::<half::f16>(total)
-                    .map_err(driver_err)?;
+                let mut output =
+                    unsafe { stream.alloc::<half::f16>(total).map_err(driver_err)? };
                 unsafe {
                     stream
                         .launch_builder(&func)
@@ -959,9 +943,8 @@ pub fn chunk(
             }
             DType::BF16 => {
                 let input = storage.as_bf16();
-                let mut output = stream
-                    .alloc_zeros::<half::bf16>(total)
-                    .map_err(driver_err)?;
+                let mut output =
+                    unsafe { stream.alloc::<half::bf16>(total).map_err(driver_err)? };
                 unsafe {
                     stream
                         .launch_builder(&func)
@@ -1015,7 +998,7 @@ pub fn upsample_nearest2x(
     match dtype {
         DType::F32 => {
             let in_data = input.as_f32();
-            let mut output = stream.alloc_zeros::<f32>(total as usize).map_err(driver_err)?;
+            let mut output = unsafe { stream.alloc::<f32>(total as usize).map_err(driver_err)? };
             unsafe {
                 stream
                     .launch_builder(&func)
@@ -1033,9 +1016,8 @@ pub fn upsample_nearest2x(
         }
         DType::F16 => {
             let in_data = input.as_f16();
-            let mut output = stream
-                .alloc_zeros::<half::f16>(total as usize)
-                .map_err(driver_err)?;
+            let mut output =
+                unsafe { stream.alloc::<half::f16>(total as usize).map_err(driver_err)? };
             unsafe {
                 stream
                     .launch_builder(&func)
@@ -1053,9 +1035,8 @@ pub fn upsample_nearest2x(
         }
         DType::BF16 => {
             let in_data = input.as_bf16();
-            let mut output = stream
-                .alloc_zeros::<half::bf16>(total as usize)
-                .map_err(driver_err)?;
+            let mut output =
+                unsafe { stream.alloc::<half::bf16>(total as usize).map_err(driver_err)? };
             unsafe {
                 stream
                     .launch_builder(&func)

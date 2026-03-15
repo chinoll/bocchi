@@ -442,9 +442,8 @@ pub fn conv2d(
     let plan = get_or_create_plan(handle, &key, dtype)?;
 
     // Allocate workspace
-    let mut workspace = stream
-        .alloc_zeros::<u8>(plan.workspace_size.max(1))
-        .map_err(driver_err)?;
+    let mut workspace =
+        unsafe { stream.alloc::<u8>(plan.workspace_size.max(1)).map_err(driver_err)? };
 
     // Alpha/beta are ALWAYS f32 regardless of data dtype.
     let alpha: f32 = 1.0;
@@ -456,7 +455,7 @@ pub fn conv2d(
         DType::F32 => {
             let x = input.as_f32();
             let w = weight.as_f32();
-            let mut y = stream.alloc_zeros::<f32>(out_elems).map_err(driver_err)?;
+            let mut y = unsafe { stream.alloc::<f32>(out_elems).map_err(driver_err)? };
 
             check(unsafe {
                 cudnn_sys::cudnnConvolutionForward(
@@ -486,9 +485,8 @@ pub fn conv2d(
         DType::F16 => {
             let x = input.as_f16();
             let w = weight.as_f16();
-            let mut y = stream
-                .alloc_zeros::<half::f16>(out_elems)
-                .map_err(driver_err)?;
+            let mut y =
+                unsafe { stream.alloc::<half::f16>(out_elems).map_err(driver_err)? };
 
             check(unsafe {
                 cudnn_sys::cudnnConvolutionForward(
@@ -517,9 +515,8 @@ pub fn conv2d(
         DType::BF16 => {
             let x = input.as_bf16();
             let w = weight.as_bf16();
-            let mut y = stream
-                .alloc_zeros::<half::bf16>(out_elems)
-                .map_err(driver_err)?;
+            let mut y =
+                unsafe { stream.alloc::<half::bf16>(out_elems).map_err(driver_err)? };
 
             check(unsafe {
                 cudnn_sys::cudnnConvolutionForward(

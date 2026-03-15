@@ -253,7 +253,7 @@ fn activation(
     match dtype {
         DType::F32 => {
             let x = input.as_f32();
-            let mut y = stream.alloc_zeros::<f32>(n).map_err(driver_err)?;
+            let mut y = unsafe { stream.alloc::<f32>(n).map_err(driver_err)? };
             check(unsafe {
                 cudnn_sys::cudnnActivationForward(
                     handle.raw(),
@@ -270,7 +270,7 @@ fn activation(
         }
         DType::F16 => {
             let x = input.as_f16();
-            let mut y = stream.alloc_zeros::<half::f16>(n).map_err(driver_err)?;
+            let mut y = unsafe { stream.alloc::<half::f16>(n).map_err(driver_err)? };
             check(unsafe {
                 cudnn_sys::cudnnActivationForward(
                     handle.raw(),
@@ -287,7 +287,7 @@ fn activation(
         }
         DType::BF16 => {
             let x = input.as_bf16();
-            let mut y = stream.alloc_zeros::<half::bf16>(n).map_err(driver_err)?;
+            let mut y = unsafe { stream.alloc::<half::bf16>(n).map_err(driver_err)? };
             check(unsafe {
                 cudnn_sys::cudnnActivationForward(
                     handle.raw(),
@@ -373,7 +373,7 @@ fn op_tensor(
         DType::F32 => {
             let a_data = a.as_f32();
             let b_data = b.as_f32();
-            let mut c_data = stream.alloc_zeros::<f32>(n).map_err(driver_err)?;
+            let mut c_data = unsafe { stream.alloc::<f32>(n).map_err(driver_err)? };
             check(unsafe {
                 cudnn_sys::cudnnOpTensor(
                     handle.raw(),
@@ -394,7 +394,7 @@ fn op_tensor(
         DType::F16 => {
             let a_data = a.as_f16();
             let b_data = b.as_f16();
-            let mut c_data = stream.alloc_zeros::<half::f16>(n).map_err(driver_err)?;
+            let mut c_data = unsafe { stream.alloc::<half::f16>(n).map_err(driver_err)? };
             check(unsafe {
                 cudnn_sys::cudnnOpTensor(
                     handle.raw(),
@@ -415,7 +415,7 @@ fn op_tensor(
         DType::BF16 => {
             let a_data = a.as_bf16();
             let b_data = b.as_bf16();
-            let mut c_data = stream.alloc_zeros::<half::bf16>(n).map_err(driver_err)?;
+            let mut c_data = unsafe { stream.alloc::<half::bf16>(n).map_err(driver_err)? };
             check(unsafe {
                 cudnn_sys::cudnnOpTensor(
                     handle.raw(),
@@ -535,7 +535,7 @@ pub fn sqrt(
     match dtype {
         DType::F32 => {
             let x = a.as_f32();
-            let mut y = stream.alloc_zeros::<f32>(n).map_err(driver_err)?;
+            let mut y = unsafe { stream.alloc::<f32>(n).map_err(driver_err)? };
             check(unsafe {
                 cudnn_sys::cudnnOpTensor(
                     handle.raw(),
@@ -555,7 +555,7 @@ pub fn sqrt(
         }
         DType::F16 => {
             let x = a.as_f16();
-            let mut y = stream.alloc_zeros::<half::f16>(n).map_err(driver_err)?;
+            let mut y = unsafe { stream.alloc::<half::f16>(n).map_err(driver_err)? };
             check(unsafe {
                 cudnn_sys::cudnnOpTensor(
                     handle.raw(),
@@ -575,7 +575,7 @@ pub fn sqrt(
         }
         DType::BF16 => {
             let x = a.as_bf16();
-            let mut y = stream.alloc_zeros::<half::bf16>(n).map_err(driver_err)?;
+            let mut y = unsafe { stream.alloc::<half::bf16>(n).map_err(driver_err)? };
             check(unsafe {
                 cudnn_sys::cudnnOpTensor(
                     handle.raw(),
@@ -736,7 +736,7 @@ pub fn softmax(
     match dtype {
         DType::F32 => {
             let x = input.as_f32();
-            let mut y = stream.alloc_zeros::<f32>(n).map_err(driver_err)?;
+            let mut y = unsafe { stream.alloc::<f32>(n).map_err(driver_err)? };
             check(unsafe {
                 cudnn_sys::cudnnSoftmaxForward(
                     handle.raw(),
@@ -754,7 +754,7 @@ pub fn softmax(
         }
         DType::F16 => {
             let x = input.as_f16();
-            let mut y = stream.alloc_zeros::<half::f16>(n).map_err(driver_err)?;
+            let mut y = unsafe { stream.alloc::<half::f16>(n).map_err(driver_err)? };
             check(unsafe {
                 cudnn_sys::cudnnSoftmaxForward(
                     handle.raw(),
@@ -772,7 +772,7 @@ pub fn softmax(
         }
         DType::BF16 => {
             let x = input.as_bf16();
-            let mut y = stream.alloc_zeros::<half::bf16>(n).map_err(driver_err)?;
+            let mut y = unsafe { stream.alloc::<half::bf16>(n).map_err(driver_err)? };
             check(unsafe {
                 cudnn_sys::cudnnSoftmaxForward(
                     handle.raw(),

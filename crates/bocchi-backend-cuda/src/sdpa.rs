@@ -181,15 +181,15 @@ pub fn flash_attention(
     let out_elems = (batch * num_heads * seq_q * head_dim) as usize;
 
     let mut workspace = if ws_size > 0 {
-        stream.alloc_zeros::<u8>(ws_size as usize).map_err(driver_err)?
+        unsafe { stream.alloc::<u8>(ws_size as usize).map_err(driver_err)? }
     } else {
-        stream.alloc_zeros::<u8>(1).map_err(driver_err)?
+        unsafe { stream.alloc::<u8>(1).map_err(driver_err)? }
     };
     let ws_ptr = workspace.device_ptr_mut(stream).0 as *mut c_void;
 
     macro_rules! run_sdpa {
         ($alloc_ty:ty, $variant:ident, $as_method:ident) => {{
-            let mut output = stream.alloc_zeros::<$alloc_ty>(out_elems).map_err(driver_err)?;
+            let mut output = unsafe { stream.alloc::<$alloc_ty>(out_elems).map_err(driver_err)? };
             let q_ptr = q.$as_method().device_ptr(stream).0 as *mut c_void;
             let k_ptr = k.$as_method().device_ptr(stream).0 as *mut c_void;
             let v_ptr = v.$as_method().device_ptr(stream).0 as *mut c_void;

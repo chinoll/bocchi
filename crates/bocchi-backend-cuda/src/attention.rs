@@ -336,21 +336,21 @@ fn attention_cudnn_mha(
 
         // --- Allocate workspace, weights (should be 0 with no projections), reserve ---
         let mut workspace: CudaSlice<u8> = if workspace_size > 0 {
-            stream.alloc_zeros::<u8>(workspace_size).map_err(driver_err)?
+            stream.alloc::<u8>(workspace_size).map_err(driver_err)?
         } else {
-            stream.alloc_zeros::<u8>(1).map_err(driver_err)?
+            stream.alloc::<u8>(1).map_err(driver_err)?
         };
 
         let weights: CudaSlice<u8> = if weight_size > 0 {
-            stream.alloc_zeros::<u8>(weight_size).map_err(driver_err)?
+            stream.alloc::<u8>(weight_size).map_err(driver_err)?
         } else {
-            stream.alloc_zeros::<u8>(1).map_err(driver_err)?
+            stream.alloc::<u8>(1).map_err(driver_err)?
         };
 
         let mut reserve: CudaSlice<u8> = if reserve_size > 0 {
-            stream.alloc_zeros::<u8>(reserve_size).map_err(driver_err)?
+            stream.alloc::<u8>(reserve_size).map_err(driver_err)?
         } else {
-            stream.alloc_zeros::<u8>(1).map_err(driver_err)?
+            stream.alloc::<u8>(1).map_err(driver_err)?
         };
 
         // Allocate output + get data pointers (dtype-generic via void pointers)
@@ -398,7 +398,7 @@ fn attention_cudnn_mha(
         // Allocate output in the correct dtype and launch
         macro_rules! run_mha {
             ($alloc_ty:ty, $storage_variant:ident) => {{
-                let mut output = stream.alloc_zeros::<$alloc_ty>(out_elems).map_err(driver_err)?;
+                let mut output = stream.alloc::<$alloc_ty>(out_elems).map_err(driver_err)?;
                 let status = cudnn_sys::cudnnMultiHeadAttnForward(
                     raw_handle,
                     attn_desc,
@@ -547,9 +547,8 @@ fn attention_cublas_softmax(
     let stride_scores = (seq_q * seq_k) as i64;
 
     let scores_elems = bh * seq_q * seq_k;
-    let mut scores = stream
-        .alloc_zeros::<f32>(scores_elems)
-        .map_err(driver_err)?;
+    let mut scores =
+        unsafe { stream.alloc::<f32>(scores_elems).map_err(driver_err)? };
 
     {
         let alpha: f32 = scale;
@@ -610,9 +609,8 @@ fn attention_cublas_softmax(
         };
 
         let mask_data = mask_storage.as_f32();
-        let mut temp = stream
-            .alloc_zeros::<f32>(scores_elems)
-            .map_err(driver_err)?;
+        let mut temp =
+            unsafe { stream.alloc::<f32>(scores_elems).map_err(driver_err)? };
 
         unsafe {
             stream
@@ -652,9 +650,8 @@ fn attention_cublas_softmax(
     // -----------------------------------------------------------------------
     // Step 4: Softmax via cuDNN (raw API using cached handle)
     // -----------------------------------------------------------------------
-    let mut attn_weights = stream
-        .alloc_zeros::<f32>(scores_elems)
-        .map_err(driver_err)?;
+    let mut attn_weights =
+        unsafe { stream.alloc::<f32>(scores_elems).map_err(driver_err)? };
 
     {
         // Use raw cudnnSoftmaxForward with the cached handle to avoid the
@@ -716,7 +713,7 @@ fn attention_cublas_softmax(
     // types (bf16 * f32), so we use all-f32 gemm here. For bf16/f16, V is
     // cast to f32 once (cheaper than casting Q+K+V as the old code did).
     let out_elems = bh * seq_q * head_dim;
-    let mut output = stream.alloc_zeros::<f32>(out_elems).map_err(driver_err)?;
+    let mut output = unsafe { stream.alloc::<f32>(out_elems).map_err(driver_err)? };
 
     let stride_v = (seq_k * head_dim) as i64;
     let stride_out = (seq_q * head_dim) as i64;
@@ -819,7 +816,7 @@ fn reshape_bshd_to_bhsd(
     match dtype {
         DType::F32 => {
             let inp = input.as_f32();
-            let mut output = stream.alloc_zeros::<f32>(total).map_err(driver_err)?;
+            let mut output = unsafe { stream.alloc::<f32>(total).map_err(driver_err)? };
             unsafe {
                 stream.launch_builder(&func)
                     .arg(inp).arg(&mut output)
@@ -831,7 +828,7 @@ fn reshape_bshd_to_bhsd(
         }
         DType::F16 => {
             let inp = input.as_f16();
-            let mut output = stream.alloc_zeros::<half::f16>(total).map_err(driver_err)?;
+            let mut output = unsafe { stream.alloc::<half::f16>(total).map_err(driver_err)? };
             unsafe {
                 stream.launch_builder(&func)
                     .arg(inp).arg(&mut output)
@@ -843,7 +840,7 @@ fn reshape_bshd_to_bhsd(
         }
         DType::BF16 => {
             let inp = input.as_bf16();
-            let mut output = stream.alloc_zeros::<half::bf16>(total).map_err(driver_err)?;
+            let mut output = unsafe { stream.alloc::<half::bf16>(total).map_err(driver_err)? };
             unsafe {
                 stream.launch_builder(&func)
                     .arg(inp).arg(&mut output)
@@ -888,7 +885,7 @@ fn reshape_bhsd_to_bshd(
     match dtype {
         DType::F32 => {
             let inp = input.as_f32();
-            let mut output = stream.alloc_zeros::<f32>(total).map_err(driver_err)?;
+            let mut output = unsafe { stream.alloc::<f32>(total).map_err(driver_err)? };
             unsafe {
                 stream.launch_builder(&func)
                     .arg(inp).arg(&mut output)
@@ -900,7 +897,7 @@ fn reshape_bhsd_to_bshd(
         }
         DType::F16 => {
             let inp = input.as_f16();
-            let mut output = stream.alloc_zeros::<half::f16>(total).map_err(driver_err)?;
+            let mut output = unsafe { stream.alloc::<half::f16>(total).map_err(driver_err)? };
             unsafe {
                 stream.launch_builder(&func)
                     .arg(inp).arg(&mut output)
@@ -912,7 +909,7 @@ fn reshape_bhsd_to_bshd(
         }
         DType::BF16 => {
             let inp = input.as_bf16();
-            let mut output = stream.alloc_zeros::<half::bf16>(total).map_err(driver_err)?;
+            let mut output = unsafe { stream.alloc::<half::bf16>(total).map_err(driver_err)? };
             unsafe {
                 stream.launch_builder(&func)
                     .arg(inp).arg(&mut output)

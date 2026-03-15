@@ -89,7 +89,7 @@ pub fn matmul(
         DType::F32 => {
             let a_data = a.as_f32();
             let b_data = b.as_f32();
-            let mut c_data = stream.alloc_zeros::<f32>(out_elems).map_err(driver_err)?;
+            let mut c_data = unsafe { stream.alloc::<f32>(out_elems).map_err(driver_err)? };
 
             if batch <= 1 {
                 let cfg = GemmConfig {
@@ -141,9 +141,8 @@ pub fn matmul(
         DType::F16 => {
             let a_data = a.as_f16();
             let b_data = b.as_f16();
-            let mut c_data = stream
-                .alloc_zeros::<half::f16>(out_elems)
-                .map_err(driver_err)?;
+            let mut c_data =
+                unsafe { stream.alloc::<half::f16>(out_elems).map_err(driver_err)? };
 
             if batch <= 1 {
                 let cfg = GemmConfig {
@@ -195,9 +194,8 @@ pub fn matmul(
         DType::BF16 => {
             let a_data = a.as_bf16();
             let b_data = b.as_bf16();
-            let mut c_data = stream
-                .alloc_zeros::<half::bf16>(out_elems)
-                .map_err(driver_err)?;
+            let mut c_data =
+                unsafe { stream.alloc::<half::bf16>(out_elems).map_err(driver_err)? };
 
             if batch <= 1 {
                 let cfg = GemmConfig {
