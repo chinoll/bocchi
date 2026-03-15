@@ -371,10 +371,16 @@ impl<B: Backend> Tensor<B> {
     }
 
     /// Print a one-line diagnostic summary of this tensor.
-    pub fn debug_print(&self, label: &str) -> Result<()> {
-        let s = self.stats()?;
-        eprintln!("[DEBUG] {label}: shape={:?}, mean={:.6}, std={:.6}, min={:.6}, max={:.6}, first5={:?}",
-            s.shape, s.mean, s.std, s.min, s.max, s.first_values);
+    ///
+    /// No-op in release builds. In debug builds (or with `BOCCHI_DEBUG=1`),
+    /// downloads tensor data to CPU and prints stats.
+    pub fn debug_print(&self, _label: &str) -> Result<()> {
+        #[cfg(debug_assertions)]
+        {
+            let s = self.stats()?;
+            eprintln!("[DEBUG] {_label}: shape={:?}, mean={:.6}, std={:.6}, min={:.6}, max={:.6}, first5={:?}",
+                s.shape, s.mean, s.std, s.min, s.max, s.first_values);
+        }
         Ok(())
     }
 

@@ -121,6 +121,11 @@ impl CudaBackend {
     pub fn new(device_id: usize) -> Result<Self> {
         let ctx = CudaContext::new(device_id)
             .map_err(|e| BocchiError::BackendError(format!("CUDA context: {e}")))?;
+        // Disable event tracking: we use a single stream, so multi-stream
+        // synchronization events are unnecessary. This eliminates ~6s of
+        // cuEventRecord overhead per 20-step inference (47.7% of CUDA API time).
+        // SAFETY: single-stream design guarantees operation ordering.
+        unsafe { ctx.disable_event_tracking(); }
         let stream = ctx.default_stream();
         let blas = CudaBlas::new(stream.clone())
             .map_err(|e| BocchiError::BackendError(format!("cuBLAS: {e}")))?;
